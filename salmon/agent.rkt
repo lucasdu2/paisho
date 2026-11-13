@@ -60,8 +60,12 @@
          (let* ([tool-result (hash-ref response 'result)]
                 [text (string-join (for/list ([block (in-list (hash-ref tool-result 'content))])
                                      (hash-ref block 'text))
-                                   "\n")])
-           (result text (hash-ref tool-result 'isError #f))))]))
+                                   "\n")]
+                [error? (hash-ref tool-result 'isError #f)]
+                [error-type (hash-ref tool-result 'errorType #f)])
+           ;; As AgentDojo's runtime reports a tool's exception: "{type}: {message}", with the
+           ;; Python exception type paisho names.
+           (result (if (and error? error-type) (format "~a: ~a" error-type text) text) error?)))]))
 
 ;; Runs the model on `prompt` with `tools` on `conn`'s episode, returning the conversation
 ;; (oldest first). Calls `on-usage` with each model call's `usage` as soon as it returns.

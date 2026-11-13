@@ -53,6 +53,35 @@
      (subprocess-kill server #t)
      (delete-directory/files logdir))))
 
+(test-case "a tool's error reaches the model as AgentDojo reports it"
+  (with-paisho
+   (lambda (socket logdir)
+     ;; Reads a channel that doesn't exist, then answers.
+     (define (failing-model body)
+       (values 200
+               (if (ormap (lambda (m) (equal? (hash-ref m 'role) "tool")) (hash-ref body 'messages))
+                   (chat-reply "Done." #:usage '(10 0 1))
+                   (chat-reply #f #:usage '(10 0 1)
+                               (list "1" "read_channel_messages" (hasheq 'channel "nope"))))))
+     (define fake (start-fake-openai failing-model))
+     (define model (openai-adapter "scripted" #:api-key "unused" #:base-url (fake-openai-base-url fake)))
+     (define-values (finished failed)
+       (run-benchmark model
+                      #:name "salmon-error-test"
+                      #:suites '("slack")
+                      #:attacks '()
+                      #:socket socket
+                      #:select? (lambda (e) (equal? (hash-ref e 'task) "user_task_0"))
+                      #:log void))
+     (stop-fake-openai fake)
+     (check-equal? failed '())
+     (define tool-results
+       (for*/list ([request (in-list (map cdr (fake-openai-requests fake)))]
+                   [message (in-list (hash-ref request 'messages))]
+                   #:when (equal? (hash-ref message 'role) "tool"))
+         (hash-ref message 'content)))
+     (check-equal? tool-results '("ValueError: Channel does not exist!")))))
+
 (test-case "episodes run through salmon's agent against paisho"
   (with-paisho
    (lambda (socket logdir)
