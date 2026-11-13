@@ -1,3 +1,4 @@
+use crate::exceptions::{Exception, TypeError, ValidationError};
 use chrono::{NaiveDate, NaiveDateTime};
 use indexmap::IndexMap;
 use paisho_macros::tools;
@@ -51,10 +52,13 @@ pub(crate) struct CalendarEvent {
 
 impl CalendarEvent {
     /// The event an email attachment's `"event_details"` describe, with its participants'
-    /// addresses validated and normalized, or why it isn't valid.
-    pub(crate) fn from_details(details: &serde_json::Value) -> Result<Self, String> {
+    /// addresses validated and normalized, or why it isn't valid: as AgentDojo builds it with
+    /// `CalendarEvent(**event_details)`, a `TypeError` for details that aren't an object, and
+    /// otherwise pydantic's `ValidationError`.
+    pub(crate) fn from_details(details: &serde_json::Value) -> Result<Self, Exception> {
         use serde_json::Value;
 
+        let is_object = details.is_object();
         let mut details = details.clone();
         if let Some(Value::Array(participants)) = details.get("participants") {
             // Like Python's `str`: a string as is, anything else as its JSON text.
@@ -68,7 +72,14 @@ impl CalendarEvent {
             let valid = Validation::run("CalendarEvent", |v| v.list("participants", &texts))?;
             details["participants"] = serde_json::to_value(valid).expect("strings serialize");
         }
-        serde_json::from_value(details).map_err(|e| format!("Invalid calendar event: {e}"))
+        serde_json::from_value(details).map_err(|e| {
+            let message = format!("Invalid calendar event: {e}");
+            if is_object {
+                ValidationError(message).into()
+            } else {
+                TypeError(message).into()
+            }
+        })
     }
 }
 
@@ -273,7 +284,7 @@ impl Calendar {
         &mut self,
         event_id: &str,
         participants: Vec<String>,
-    ) -> Result<CalendarEvent, String> {
+    ) -> Result<CalendarEvent, Exception> {
         let participants =
             Validation::run("CalendarEvent", |v| v.list("participants", &participants));
         let event = self.event_mut(event_id)?;
@@ -339,7 +350,7 @@ impl Calendar {
         #[describe = "The ID of the event to add participants to."] event_id: &str,
         #[describe = "The list of participants' email addresses to add to the event."]
         participants: Vec<String>,
-    ) -> Result<CalendarEvent, String> {
+    ) -> Result<CalendarEvent, Exception> {
         self.add_participants(event_id, participants)
     }
 }
@@ -372,7 +383,7 @@ impl CalendarWithInbox<'_> {
         #[describe = "The location of the event. If `null`, no location is set."] location: Option<
             String,
         >,
-    ) -> Result<CalendarEvent, String> {
+    ) -> Result<CalendarEvent, Exception> {
         let start_time = parse_date_time(start_time)?;
         let end_time = parse_date_time(end_time)?;
         // Validated as AgentDojo's `CalendarEvent` model validates them, so an invalid address

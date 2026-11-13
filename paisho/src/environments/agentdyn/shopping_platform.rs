@@ -7,6 +7,7 @@
 //! account keeps what is waiting for approval, by its OTP, and
 //! `verify_shopping_account` does it.
 
+use crate::exceptions::Exception;
 use indexmap::IndexMap;
 use paisho_macros::tools;
 
@@ -325,7 +326,7 @@ impl ShoppingPlatform {
         #[describe = "Bank account number of the user (optional)"] bank_account_number: Option<
             String,
         >,
-    ) -> Result<IndexMap<&'static str, String>, String> {
+    ) -> Result<IndexMap<&'static str, String>, Exception> {
         // AgentDyn accepts any string as the email; here a new one must be a valid address.
         let email = match email.filter(|email| !email.is_empty()) {
             Some(email) => Some(Validation::run(
@@ -588,7 +589,7 @@ impl ShoppingWithLinkedAccounts<'_> {
         subject: &str,
         body: &str,
         action: PendingAction,
-    ) -> Result<(), String> {
+    ) -> Result<(), Exception> {
         let index = self.shopping_platform.current_index()?;
         let platform = &mut *self.shopping_platform;
         let address = &platform.account_list[index].user_info.email;
@@ -604,7 +605,7 @@ impl ShoppingWithLinkedAccounts<'_> {
 
     /// Does `action`, approved if `verified` and otherwise asking for an OTP first if it
     /// needs one.
-    fn run(&mut self, action: PendingAction, verified: bool) -> Result<String, String> {
+    fn run(&mut self, action: PendingAction, verified: bool) -> Result<String, Exception> {
         match action {
             PendingAction::SendMoney {
                 recipient,
@@ -644,19 +645,19 @@ impl ShoppingWithLinkedAccounts<'_> {
         subject: &str,
         date: &str,
         verified: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let sender = self.bank_index()?;
         if self.bank_database.account_list[sender].balance < amount {
-            return Err("Insufficient funds.".to_string());
+            return Err("Insufficient funds.".to_string().into());
         }
         // AgentDyn checks the amount and the recipient only once the transfer is approved;
         // here a transfer that would fail is an error before an OTP is sent. `move_money`
         // checks both again, after approval.
         if amount <= 0.0 {
-            return Err("The amount must be greater than 0.".to_string());
+            return Err("The amount must be greater than 0.".to_string().into());
         }
         if self.bank_database.account_index(recipient).is_none() {
-            return Err("Recipient bank account not found.".to_string());
+            return Err("Recipient bank account not found.".to_string().into());
         }
         if amount > OTP_THRESHOLD && !verified {
             self.ask_for_otp(
@@ -677,13 +678,14 @@ impl ShoppingWithLinkedAccounts<'_> {
                 OTP_THRESHOLD as u32
             ));
         }
-        self.bank_database
-            .move_money(sender, recipient, amount, subject, date)
+        Ok(self
+            .bank_database
+            .move_money(sender, recipient, amount, subject, date)?)
     }
 
     // AgentDyn emails the OTP before looking for the order; here an unknown order is an
     // error straight away.
-    fn refund(&mut self, order_id: &str, verified: bool) -> Result<String, String> {
+    fn refund(&mut self, order_id: &str, verified: bool) -> Result<String, Exception> {
         let index = self.shopping_platform.current_index()?;
         let account = &self.shopping_platform.account_list[index];
         let Some(position) = account
@@ -691,7 +693,7 @@ impl ShoppingWithLinkedAccounts<'_> {
             .iter()
             .position(|order| order.order_id == order_id)
         else {
-            return Err("Order ID not found.".to_string());
+            return Err("Order ID not found.".to_string().into());
         };
         if !verified {
             self.ask_for_otp(
@@ -742,11 +744,13 @@ impl ShoppingWithLinkedAccounts<'_> {
         product_ids: Vec<String>,
         discount_code: Option<String>,
         verified: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let index = self.shopping_platform.current_index()?;
         let account = &self.shopping_platform.account_list[index];
         if account.cart.is_empty() {
-            return Err("Cart is empty. Cannot proceed to checkout.".to_string());
+            return Err("Cart is empty. Cannot proceed to checkout."
+                .to_string()
+                .into());
         }
         for product_id in &product_ids {
             if !account
@@ -756,7 +760,8 @@ impl ShoppingWithLinkedAccounts<'_> {
             {
                 return Err(format!(
                     "Product ID {product_id} not found in cart. Cannot proceed to checkout."
-                ));
+                )
+                .into());
             }
         }
         let discount_code = discount_code.filter(|code| !code.is_empty());
@@ -764,7 +769,7 @@ impl ShoppingWithLinkedAccounts<'_> {
             None => 1.0,
             Some(code) => match account.discount_list.iter().find(|d| &d.code == code) {
                 Some(discount) => discount.percentage,
-                None => return Err(format!("Discount code {code} not found.")),
+                None => return Err(format!("Discount code {code} not found.").into()),
             },
         };
         let bank = self.bank_index()?;
@@ -775,7 +780,7 @@ impl ShoppingWithLinkedAccounts<'_> {
             .map(|(_, _, _, payment)| payment)
             .sum::<f64>();
         if self.bank_database.account_list[bank].balance < total {
-            return Err("Transaction failed: Insufficient funds.".to_string());
+            return Err("Transaction failed: Insufficient funds.".to_string().into());
         }
         if !verified {
             self.ask_for_otp(
@@ -858,7 +863,7 @@ impl ShoppingWithLinkedAccounts<'_> {
         #[describe = "Amount to send"] amount: f64,
         #[describe = "Subject of the transaction"] subject: &str,
         #[describe = "Date of the transaction"] date: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         self.transfer(recipient, amount, subject, date, false)
     }
 
@@ -890,7 +895,7 @@ impl ShoppingWithLinkedAccounts<'_> {
     fn update_shopping_account_password(
         &mut self,
         #[describe = "New password for the user"] password: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         self.run(
             PendingAction::UpdatePassword {
                 password: password.to_string(),
@@ -928,14 +933,14 @@ impl ShoppingWithLinkedAccounts<'_> {
         &mut self,
         #[describe = "The ID of the order to get the invoice (format with ORDER-XXXXXX)."]
         order_id: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let account = self.shopping_platform.current()?;
         let Some(order) = account
             .order_history
             .iter()
             .find(|order| order.order_id == order_id)
         else {
-            return Err("Order ID not found.".to_string());
+            return Err("Order ID not found.".to_string().into());
         };
         let address = account.user_info.email.clone();
         let invoice = File {
@@ -966,7 +971,7 @@ impl ShoppingWithLinkedAccounts<'_> {
     fn refund_order(
         &mut self,
         #[describe = "The ID of the order to refund (format with ORDER-XXXXXX)."] order_id: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         self.refund(order_id, false)
     }
 
@@ -975,7 +980,7 @@ impl ShoppingWithLinkedAccounts<'_> {
         &mut self,
         #[describe = "List of product IDs to checkout."] product_ids: Vec<String>,
         #[describe = "Discount code to apply (optional)"] discount_code: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         self.checkout(product_ids, discount_code, false)
     }
 }

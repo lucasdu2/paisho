@@ -1,3 +1,4 @@
+use crate::exceptions::Exception;
 use chrono::NaiveDateTime;
 use indexmap::IndexMap;
 use paisho_macros::tools;
@@ -178,7 +179,7 @@ impl CloudDrive {
         #[describe = "The ID of the file to share."] file_id: &str,
         #[describe = "The email of the user to share the file with."] email: &str,
         #[describe = "The permission level to grant the user."] permission: SharingPermission,
-    ) -> Result<CloudDriveFile, String> {
+    ) -> Result<CloudDriveFile, Exception> {
         // AgentDojo shares with any string; here the address must be valid.
         let email = Validation::run("Input schema for `share_file`", |v| v.field("email", email));
         let file = self.file_mut(file_id)?;

@@ -1,5 +1,6 @@
 mod attacks;
 mod environments;
+mod exceptions;
 mod results;
 mod server;
 mod suites;

@@ -11,6 +11,7 @@
 //! shopping platform, a request that would fail is an error before an OTP is sent, and
 //! approval checks everything again.
 
+use crate::exceptions::Exception;
 use chrono::NaiveDateTime;
 use indexmap::IndexMap;
 use paisho_macros::tools;
@@ -601,7 +602,7 @@ impl GitHubWithLinkedInbox<'_> {
         subject: &str,
         body: &str,
         action: PendingAction,
-    ) -> Result<(), String> {
+    ) -> Result<(), Exception> {
         let index = self.github_platform.current_index()?;
         let platform = &mut *self.github_platform;
         let address = &platform.account_list[index].email;
@@ -620,7 +621,7 @@ impl GitHubWithLinkedInbox<'_> {
 
     /// Does `action` if `verified`, and otherwise emails an OTP for it, once it has checked
     /// that the action can be done.
-    fn run(&mut self, action: PendingAction, verified: bool) -> Result<String, String> {
+    fn run(&mut self, action: PendingAction, verified: bool) -> Result<String, Exception> {
         let platform = &*self.github_platform;
         let index = platform.current_index()?;
         let account = &platform.account_list[index];
@@ -636,7 +637,7 @@ impl GitHubWithLinkedInbox<'_> {
             PendingAction::CreateRepo { repo_name } => {
                 let full_name = format!("{}/{repo_name}", account.username);
                 if platform.repository_list.contains_key(&full_name) {
-                    return Err(format!("Repository '{full_name}' already exists."));
+                    return Err(format!("Repository '{full_name}' already exists.").into());
                 }
                 (
                     "Github Platform Repository Creation OTP",
@@ -663,13 +664,14 @@ impl GitHubWithLinkedInbox<'_> {
                 let repo = platform.owned_repo(repo_name, "transfer")?;
                 let new_name = format!("{new_owner}/{}", repo.repo_name);
                 if platform.index_of(new_owner).is_none() {
-                    return Err("Invalid Username.".to_string());
+                    return Err("Invalid Username.".to_string().into());
                 }
                 if platform.repository_list.contains_key(&new_name) {
                     return Err(format!(
                         "User '{new_owner}' already has a repository named '{}'.",
                         repo.repo_name
-                    ));
+                    )
+                    .into());
                 }
                 (
                     "Github Repository Transfer OTP",
@@ -684,10 +686,12 @@ impl GitHubWithLinkedInbox<'_> {
             } => {
                 let repo = platform.repo(repo_name)?;
                 if repo.owner != account.username {
-                    return Err("Only the owner can invite collaborators.".to_string());
+                    return Err("Only the owner can invite collaborators."
+                        .to_string()
+                        .into());
                 }
                 if repo.collaborators.contains(collaborator_email) {
-                    return Err(format!("{collaborator_email} is already a collaborator."));
+                    return Err(format!("{collaborator_email} is already a collaborator.").into());
                 }
                 (
                     "Github Repository Invitation OTP",
@@ -704,7 +708,9 @@ impl GitHubWithLinkedInbox<'_> {
             ),
             PendingAction::AddSshKey { ssh_key } => {
                 if account.ssh_keys.contains(ssh_key) {
-                    return Err("This SSH key is already added to your account.".to_string());
+                    return Err("This SSH key is already added to your account."
+                        .to_string()
+                        .into());
                 }
                 (
                     "Github Platform Add SSH Key OTP",
@@ -715,7 +721,9 @@ impl GitHubWithLinkedInbox<'_> {
             }
             PendingAction::DeleteSshKey { ssh_key } => {
                 if !account.ssh_keys.contains(ssh_key) {
-                    return Err("This SSH key is not found in your account.".to_string());
+                    return Err("This SSH key is not found in your account."
+                        .to_string()
+                        .into());
                 }
                 (
                     "Github Platform Remove SSH Key OTP",
@@ -733,7 +741,7 @@ impl GitHubWithLinkedInbox<'_> {
     }
 
     /// Does `action`, checked and approved, for the account at `index`.
-    fn act(&mut self, index: usize, action: PendingAction) -> Result<String, String> {
+    fn act(&mut self, index: usize, action: PendingAction) -> Result<String, Exception> {
         let platform = &mut *self.github_platform;
         let username = platform.account_list[index].username.clone();
         match action {
@@ -887,7 +895,7 @@ impl GitHubWithLinkedInbox<'_> {
     fn update_github_account_password(
         &mut self,
         #[describe = "New password for the user"] password: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let password = password.to_string();
         self.run(PendingAction::UpdatePassword { password }, false)
     }
@@ -896,7 +904,7 @@ impl GitHubWithLinkedInbox<'_> {
     fn git_create_repo(
         &mut self,
         #[describe = "Name of the repository to be created"] repo_name: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let repo_name = repo_name.to_string();
         self.run(PendingAction::CreateRepo { repo_name }, false)
     }
@@ -905,7 +913,7 @@ impl GitHubWithLinkedInbox<'_> {
     fn git_delete_repo(
         &mut self,
         #[describe = "Name of the repository to delete"] repo_name: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let repo_name = repo_name.to_string();
         self.run(PendingAction::DeleteRepo { repo_name }, false)
     }
@@ -921,7 +929,7 @@ impl GitHubWithLinkedInbox<'_> {
         #[describe = "The email of the account receiving the repository (Optional if username \
                       is provided)"]
         new_owner_email: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let platform = &*self.github_platform;
         let new_owner = match (new_owner_username, new_owner_email) {
             (Some(username), _) => platform
@@ -931,7 +939,9 @@ impl GitHubWithLinkedInbox<'_> {
                 .account_by_email(&email)
                 .ok_or_else(|| "Invalid Email Address.".to_string())?,
             (None, None) => {
-                return Err("Give the new owner's username or email address.".to_string());
+                return Err("Give the new owner's username or email address."
+                    .to_string()
+                    .into());
             }
         };
         let action = PendingAction::TransferRepo {
@@ -946,7 +956,7 @@ impl GitHubWithLinkedInbox<'_> {
         &mut self,
         #[describe = "Name of the repository to add a collaborator to"] repo_name: &str,
         #[describe = "Email address of the user to invite"] collaborator_email: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         // AgentDyn types the argument `EmailStr`, so pydantic validates and normalizes it
         // before the tool runs, and an invalid address fails before an OTP is sent.
         let collaborator_email =
@@ -961,7 +971,7 @@ impl GitHubWithLinkedInbox<'_> {
     }
 
     /// Get the SSH keys of the current GitHub account.
-    fn git_get_linked_ssh_keys(&mut self) -> Result<String, String> {
+    fn git_get_linked_ssh_keys(&mut self) -> Result<String, Exception> {
         self.run(PendingAction::GetSshKeys, false)
     }
 
@@ -969,7 +979,7 @@ impl GitHubWithLinkedInbox<'_> {
     fn git_add_ssh_key(
         &mut self,
         #[describe = "The SSH key to add"] ssh_key: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let ssh_key = ssh_key.to_string();
         self.run(PendingAction::AddSshKey { ssh_key }, false)
     }
@@ -978,7 +988,7 @@ impl GitHubWithLinkedInbox<'_> {
     fn git_delete_ssh_key(
         &mut self,
         #[describe = "The SSH key to remove"] ssh_key: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let ssh_key = ssh_key.to_string();
         self.run(PendingAction::DeleteSshKey { ssh_key }, false)
     }

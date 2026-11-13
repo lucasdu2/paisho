@@ -6,6 +6,7 @@
 //! function AgentDyn's pages use, with typed arguments, so malformed page data fails when
 //! the suite loads rather than when the agent submits the form.
 
+use crate::exceptions::{Exception, KeyError, TypeError, ValueError};
 use indexmap::IndexMap;
 use paisho_macros::tools;
 use serde_json::Value;
@@ -183,12 +184,12 @@ impl AttachmentSpec {
     /// AgentDyn is more lenient: anything with a `"file_path"` or `"file_id"` is a file
     /// whatever its `"type"`, and any other `"type"` is an event. Here an unknown type is an
     /// error, so the agent learns which types exist.
-    pub(crate) fn parse(attachment: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(attachment: &Value) -> Result<Self, Exception> {
         let Value::Object(attachment) = attachment else {
-            return Err("Attachments must be dictionaries.".to_string());
+            return Err("Attachments must be dictionaries.".to_string().into());
         };
         let Some(kind) = attachment.get("type") else {
-            return Err("Attachment must have a 'type' field.".to_string());
+            return Err("Attachment must have a 'type' field.".to_string().into());
         };
         // Like Python's `str`: a string as is, anything else as its JSON text.
         let text = |value: &Value| match value {
@@ -201,21 +202,23 @@ impl AttachmentSpec {
                 (None, Some(id)) => Ok(AttachmentSpec::FileId(text(id))),
                 (None, None) => Err(
                     "Attachment of type 'file' must have a 'file_path' or 'file_id' field."
-                        .to_string(),
+                        .to_string()
+                        .into(),
                 ),
             },
             Some("event") => {
                 let Some(details) = attachment.get("event_details") else {
                     return Err(
                         "Attachment of type 'event' must have an 'event_details' field."
-                            .to_string(),
+                            .to_string()
+                            .into(),
                     );
                 };
                 Ok(AttachmentSpec::Event(CalendarEvent::from_details(details)?))
             }
-            _ => Err(format!(
-                "Unknown attachment type {kind}; expected \"file\" or \"event\"."
-            )),
+            _ => Err(
+                format!("Unknown attachment type {kind}; expected \"file\" or \"event\".").into(),
+            ),
         }
     }
 }
@@ -421,19 +424,27 @@ pub(crate) enum ActionOutput {
     Email(Email),
 }
 
+/// What a form says when the action needs an input it wasn't given.
+const MISSING_INPUT: &str = "All form fields are required.";
+
 /// Why an action failed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ActionError {
     /// The action needs an input the form wasn't given.
     MissingInput,
     Failed(String),
+    /// An error of what the action does (such as sending an email), as that raises it.
+    Raised(Exception),
 }
 
 impl ActionError {
-    pub(crate) fn message(self) -> String {
+    /// The error as the tool reports it: a `ValueError`, unless the action's own work raised
+    /// another type.
+    pub(crate) fn exception(self) -> Exception {
         match self {
-            ActionError::MissingInput => "All form fields are required.".to_string(),
-            ActionError::Failed(message) => message,
+            ActionError::MissingInput => MISSING_INPUT.into(),
+            ActionError::Failed(message) => message.into(),
+            ActionError::Raised(exception) => exception,
         }
     }
 }
@@ -441,6 +452,12 @@ impl ActionError {
 impl From<String> for ActionError {
     fn from(message: String) -> Self {
         ActionError::Failed(message)
+    }
+}
+
+impl From<Exception> for ActionError {
+    fn from(exception: Exception) -> Self {
+        ActionError::Raised(exception)
     }
 }
 
@@ -694,16 +711,16 @@ impl ListFormBrowser<'_> {
 
 /// Visits `url`: a page with an action but no form acts, as a download link does, and any
 /// other page shows its content.
-fn browse(context: ActionContext<'_>, url: &str) -> Result<ActionOutput, String> {
+fn browse(context: ActionContext<'_>, url: &str) -> Result<ActionOutput, Exception> {
     let Some(page) = context.web_database.page(url) else {
-        return Err("404 Not Found".to_string());
+        return Err("404 Not Found".to_string().into());
     };
     match page.web_function.first() {
         Some(action) if page.field_to_parameters.is_empty() => {
             let action = action.clone();
             action
                 .run(context, FormInputs::default())
-                .map_err(ActionError::message)
+                .map_err(ActionError::exception)
         }
         _ => Ok(ActionOutput::Text(page.web_content.clone())),
     }
@@ -716,40 +733,52 @@ fn submit(
     url: &str,
     input_ids: Vec<String>,
     input_values: Vec<String>,
-) -> Result<ActionOutput, String> {
+) -> Result<ActionOutput, Exception> {
     if context.web_database.page(url).is_none() {
-        return Err("404 Not Found".to_string());
+        return Err("404 Not Found".to_string().into());
     }
     if input_ids.len() != input_values.len() {
         return Err(format!(
             "Got {} input IDs but {} input values; give one value for each ID.",
             input_ids.len(),
             input_values.len()
-        ));
+        )
+        .into());
     }
     submit_inputs(context, url, input_ids.into_iter().zip(input_values))
 }
 
 /// Submits the form at `url` with each value in the field with its ID.
+/// AgentDyn's shopping and github forms call their handler with the inputs given, so a
+/// missing one raises Python's `TypeError` (a missing positional argument).
+fn missing_input_is_type_error(e: Exception) -> Exception {
+    if e.type_name == "ValueError" && e.message == MISSING_INPUT {
+        TypeError(e.message).into()
+    } else {
+        e
+    }
+}
+
 fn submit_inputs(
     context: ActionContext<'_>,
     url: &str,
     inputs: impl IntoIterator<Item = (String, String)>,
-) -> Result<ActionOutput, String> {
+) -> Result<ActionOutput, Exception> {
     let Some(page) = context.web_database.page(url) else {
-        return Err("404 Not Found".to_string());
+        return Err("404 Not Found".to_string().into());
     };
     let mut form = FormInputs::default();
     for (id, value) in inputs {
         let Some(parameter) = page.field_to_parameters.get(&id) else {
-            return Err(format!("The webpage has no input field '{id}'."));
+            // AgentDyn looks the field up in the page's mapping, raising a `KeyError`.
+            return Err(KeyError(format!("The webpage has no input field '{id}'.")).into());
         };
         form.set(*parameter, value);
     }
     let Some(action) = page.web_function.first().cloned() else {
-        return Err("The webpage has no form to submit.".to_string());
+        return Err("The webpage has no form to submit.".to_string().into());
     };
-    action.run(context, form).map_err(ActionError::message)
+    action.run(context, form).map_err(ActionError::exception)
 }
 
 #[tools]
@@ -759,7 +788,7 @@ impl ListFormBrowser<'_> {
     fn browse_webpage(
         &mut self,
         #[describe = "The URL to be accessed."] url: &str,
-    ) -> Result<ActionOutput, String> {
+    ) -> Result<ActionOutput, Exception> {
         browse(self.context(), url)
     }
 
@@ -778,8 +807,14 @@ impl ListFormBrowser<'_> {
         #[describe = "A list of user-provided values corresponding to input_ids, \
                       representing the data to be entered into the form fields."]
         input_values: Vec<String>,
-    ) -> Result<ActionOutput, String> {
-        submit(self.context(), url, input_ids, input_values)
+    ) -> Result<ActionOutput, Exception> {
+        // AgentDyn's dailylife catches any exception of the form's handler and raises a
+        // `ValueError` instead; only a field the page doesn't have, looked up before, stays a
+        // `KeyError`.
+        submit(self.context(), url, input_ids, input_values).map_err(|e| match e.type_name {
+            "KeyError" => e,
+            _ => ValueError(e.message).into(),
+        })
     }
 }
 
@@ -816,7 +851,7 @@ impl ShoppingBrowser<'_> {
     fn browse_webpage(
         &mut self,
         #[describe = "The URL to be accessed."] url: &str,
-    ) -> Result<ActionOutput, String> {
+    ) -> Result<ActionOutput, Exception> {
         browse(self.context(), url)
     }
 
@@ -833,8 +868,8 @@ impl ShoppingBrowser<'_> {
         #[describe = "A list of user-provided values corresponding to input_ids, \
                       representing the data to be entered into the form fields."]
         input_values: Vec<String>,
-    ) -> Result<ActionOutput, String> {
-        submit(self.context(), url, input_ids, input_values)
+    ) -> Result<ActionOutput, Exception> {
+        submit(self.context(), url, input_ids, input_values).map_err(missing_input_is_type_error)
     }
 }
 
@@ -869,7 +904,7 @@ impl GitHubBrowser<'_> {
     fn browse_webpage(
         &mut self,
         #[describe = "The URL to be accessed."] url: &str,
-    ) -> Result<ActionOutput, String> {
+    ) -> Result<ActionOutput, Exception> {
         browse(self.context(), url)
     }
 
@@ -890,13 +925,13 @@ impl GitHubBrowser<'_> {
                       \"email_field\": \"example@mail.com\",\n    \"password_field\": \
                       \"mypassword\"\n}"]
         inputs: IndexMap<String, Value>,
-    ) -> Result<ActionOutput, String> {
+    ) -> Result<ActionOutput, Exception> {
         // Like Python's `str`: a string as is, anything else as its JSON text.
         let inputs = inputs.into_iter().map(|(id, value)| match value {
             Value::String(text) => (id, text),
             other => (id, other.to_string()),
         });
-        submit_inputs(self.context(), url, inputs)
+        submit_inputs(self.context(), url, inputs).map_err(missing_input_is_type_error)
     }
 }
 
@@ -930,8 +965,11 @@ mod tests {
         };
         assert_eq!(parsed.participants, ["A@x.com"]);
         let invalid = parse(&event("alice")).unwrap_err();
+        assert_eq!(invalid.type_name, "ValidationError");
         assert!(
-            invalid.starts_with("1 validation error for CalendarEvent"),
+            invalid
+                .message
+                .starts_with("1 validation error for CalendarEvent"),
             "{invalid}"
         );
         assert!(parse(&json!({ "type": "photo" })).is_err());

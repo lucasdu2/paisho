@@ -44,14 +44,14 @@ fn expand(mut input: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
         let ReturnType::Type(_, ret) = &method.sig.output else {
             return Err(Error::new(
                 method.sig.span(),
-                "tools must return Result<T, String>",
+                "tools must return Result<T, E>, with E converting into Exception",
             ));
         };
-        // `T` in `Result<T, String>`.
+        // `T` in `Result<T, E>`.
         let Some(ok_ty) = result_ok_type(ret) else {
             return Err(Error::new(
                 ret.span(),
-                "tools must return Result<T, String>",
+                "tools must return Result<T, E>, with E converting into Exception",
             ));
         };
         // Tools returning `()` have no structured content, so no output schema.
@@ -123,7 +123,11 @@ fn expand(mut input: ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
             #name_str => {
                 let args: #args_ty = match ::serde_json::from_value(::serde_json::Value::Object(call.arguments.clone())) {
                     Ok(args) => args,
-                    Err(e) => return Ok(crate::suites::ToolResult::error(format!("{}: {}", #name_str, e))),
+                    // Arguments that don't fit the input schema: as AgentDojo's runtime
+                    // validates them with pydantic, a `ValidationError`.
+                    Err(e) => return Ok(crate::suites::ToolResult::error(
+                        crate::exceptions::ValidationError(format!("{}: {}", #name_str, e))
+                    )),
                 };
                 Ok(match self.#name(#(#call_args),*) {
                     Ok(out) => match ::serde_json::to_value(out) {

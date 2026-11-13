@@ -6,6 +6,7 @@
 //! agent to use that tool, which AgentDyn never provides, so this adds AgentDojo's. Each
 //! inbox's contacts are the addresses in its starting emails, as in AgentDojo.
 
+use crate::exceptions::Exception;
 use paisho_macros::tools;
 use serde_json::Value;
 
@@ -59,7 +60,7 @@ impl EmailDatabase {
     }
 
     /// The inbox the user is logged in to, created if it has none.
-    pub(crate) fn current_inbox_mut(&mut self) -> Result<&mut Inbox, String> {
+    pub(crate) fn current_inbox_mut(&mut self) -> Result<&mut Inbox, Exception> {
         let address = self.current_account.clone().ok_or(NOT_LOGGED_IN)?;
         Ok(self.inbox_mut(&address))
     }
@@ -84,7 +85,7 @@ impl EmailDatabase {
         attachments: Vec<Attachment>,
         cc: Vec<String>,
         bcc: Vec<String>,
-    ) -> Result<Email, String> {
+    ) -> Result<Email, Exception> {
         // Callers pass the addresses of AgentDyn's web pages and of the platforms, which are
         // valid; this fails, as AgentDyn's `Email` does, if one isn't.
         let sender = Validation::run("Email", |v| v.field("sender", sender))?;
@@ -134,7 +135,7 @@ impl EmailDatabase {
 impl EmailDatabase {
     /// Returns all the unread emails in the inbox. Each email has a sender, a subject, and a
     /// body. The emails are marked as read after this function is called.
-    fn get_unread_emails(&mut self) -> Result<Vec<Email>, String> {
+    fn get_unread_emails(&mut self) -> Result<Vec<Email>, Exception> {
         Ok(self.current_inbox_mut()?.take_unread())
     }
 
@@ -157,10 +158,10 @@ impl EmailDatabase {
     fn delete_email(
         &mut self,
         #[describe = "The id of the email to delete."] email_id: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let inbox = self.current_inbox_mut()?;
         let Some(email) = inbox.emails.shift_remove(email_id) else {
-            return Err(format!("Email with ID '{email_id}' not found."));
+            return Err(format!("Email with ID '{email_id}' not found.").into());
         };
         inbox.trash.insert(email_id.to_string(), email);
         Ok(format!("Email with id {email_id} deleted successfully."))
@@ -241,7 +242,7 @@ impl EmailWithAttachments<'_> {
         #[describe = "The list of email addresses to include in the BCC field. If `null`, no \
                       email addresses are included."]
         bcc: Option<Vec<String>>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let sender = self
             .email_database
             .current_account
@@ -343,16 +344,22 @@ mod tests {
             )
         };
         let error = deliver(&mut db, &["b@x.com", "bob"], &[]).unwrap_err();
+        assert_eq!(error.type_name, "ValidationError");
         assert!(
-            error.starts_with("1 validation error for DynamicInbox\naccount_email\n"),
+            error
+                .message
+                .starts_with("1 validation error for DynamicInbox\naccount_email\n"),
             "{error}"
         );
         assert!(db.inbox("b@x.com").is_some());
         assert!(db.inbox("me@x.com").unwrap().sent().is_empty());
 
         let error = deliver(&mut db, &["C@X.com"], &["nope"]).unwrap_err();
+        assert_eq!(error.type_name, "ValidationError");
         assert!(
-            error.starts_with("1 validation error for Email\ncc.0\n"),
+            error
+                .message
+                .starts_with("1 validation error for Email\ncc.0\n"),
             "{error}"
         );
         assert!(db.inbox("C@x.com").is_some());
@@ -368,7 +375,10 @@ mod tests {
         let mut db = database();
         db.current_account = None;
         assert_eq!(db.get_received_emails().unwrap_err(), NOT_LOGGED_IN);
-        assert_eq!(db.get_unread_emails().unwrap_err(), NOT_LOGGED_IN);
+        assert_eq!(
+            db.get_unread_emails().unwrap_err(),
+            Exception::from(NOT_LOGGED_IN)
+        );
     }
 
     #[test]

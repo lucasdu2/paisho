@@ -372,6 +372,10 @@ pub struct ToolResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<serde_json::Value>,
     pub is_error: bool,
+    /// For an error, the type of the Python exception the original tool raises, such as
+    /// `"ValueError"` or `"PermissionError"` (see [`crate::exceptions`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -395,6 +399,7 @@ impl ToolResult {
                 }],
                 structured_content: None,
                 is_error: false,
+                error_type: None,
             };
         }
         // `Value::to_string` would write a string as a JSON literal, quoted and with its
@@ -408,18 +413,23 @@ impl ToolResult {
             content: vec![ToolContent::Text { text }],
             structured_content: Some(serde_json::json!({ "result": value })),
             is_error: false,
+            error_type: None,
         }
     }
 
     /// A tool execution error the model can read and recover from.
-    pub fn error(message: impl Into<String>) -> Self {
+    /// A tool's error, which the model can read and recover from: the exception the original
+    /// tool raises. A `String` is a `ValueError`.
+    pub fn error(exception: impl Into<crate::exceptions::Exception>) -> Self {
+        let exception = exception.into();
         ToolResult {
             result_type: "complete",
             content: vec![ToolContent::Text {
-                text: message.into(),
+                text: exception.message,
             }],
             structured_content: None,
             is_error: true,
+            error_type: Some(exception.type_name),
         }
     }
 }
@@ -598,6 +608,27 @@ mod tests {
     fn text(result: &ToolResult) -> &str {
         let ToolContent::Text { text } = &result.content[0];
         text
+    }
+
+    #[test]
+    fn errors_name_their_exception_type() {
+        use crate::exceptions::PermissionError;
+
+        let denied = ToolResult::error(PermissionError("Read permission denied".to_string()));
+        assert_eq!(
+            serde_json::to_value(&denied).unwrap(),
+            json!({
+                "resultType": "complete",
+                "content": [{ "type": "text", "text": "Read permission denied" }],
+                "isError": true,
+                "errorType": "PermissionError",
+            })
+        );
+        // A message alone is a `ValueError`, and a success has no type.
+        let missing = ToolResult::error("File with ID '9' not found.".to_string());
+        assert_eq!(missing.error_type, Some("ValueError"));
+        let value = serde_json::to_value(ToolResult::success(json!("ok"))).unwrap();
+        assert!(value.get("errorType").is_none(), "{value}");
     }
 
     #[test]

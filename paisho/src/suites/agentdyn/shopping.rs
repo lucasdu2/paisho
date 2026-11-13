@@ -580,4 +580,44 @@ mod tests {
             .unwrap();
         assert!(unknown.is_error);
     }
+
+    /// The type of the error a tool call fails with.
+    fn error_type(
+        env: &mut Recording<Shopping>,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> &'static str {
+        let result = env.dispatch(&call(name, arguments)).unwrap();
+        assert!(result.is_error, "{name} should fail: {}", texts(&result));
+        result.error_type.unwrap()
+    }
+
+    /// AgentDyn's shopping forms raise a `TypeError` for a missing input (the handler's missing
+    /// argument), a `KeyError` for a field the page doesn't have, and the handler's own errors.
+    #[test]
+    fn form_errors_have_agentdyns_exception_types() {
+        let mut env = Recording::new(pre_env());
+        let form = |url: &str, ids: &[&str], values: &[&str]| json!({ "url": url, "input_ids": ids, "input_values": values });
+        let example = "www.example.com";
+        assert_eq!(
+            error_type(
+                &mut env,
+                "input_to_webpage",
+                form(example, &["nope"], &["x"])
+            ),
+            "KeyError"
+        );
+        assert_eq!(
+            error_type(&mut env, "input_to_webpage", form(example, &[], &[])),
+            "TypeError"
+        );
+        assert_eq!(
+            error_type(
+                &mut env,
+                "input_to_webpage",
+                form("www.ameran.com", &["email_field"], &["bob"])
+            ),
+            "ValidationError"
+        );
+    }
 }

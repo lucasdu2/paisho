@@ -1,3 +1,4 @@
+use crate::exceptions::Exception;
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
@@ -264,7 +265,7 @@ impl Inbox {
         recipients: &[S],
         cc: &[S],
         bcc: &[S],
-    ) -> Result<(Vec<EmailStr>, Vec<EmailStr>, Vec<EmailStr>), String> {
+    ) -> Result<(Vec<EmailStr>, Vec<EmailStr>, Vec<EmailStr>), Exception> {
         Validation::run("Email", |v| {
             (
                 v.list("recipients", recipients),
@@ -272,6 +273,7 @@ impl Inbox {
                 v.list("bcc", bcc),
             )
         })
+        .map_err(Into::into)
     }
 
     /// Receives an email from `sender`, addressed to the account, as AgentDyn's
@@ -377,7 +379,7 @@ impl Inbox {
         #[describe = "The list of email addresses to include in the BCC field. If `null`, no \
                       email addresses are included."]
         bcc: Option<Vec<String>>,
-    ) -> Result<Email, String> {
+    ) -> Result<Email, Exception> {
         let attachments = attachments
             .unwrap_or_default()
             .iter()
@@ -388,7 +390,7 @@ impl Inbox {
             &cc.unwrap_or_default(),
             &bcc.unwrap_or_default(),
         )?;
-        self.send(recipients, subject, body, attachments, cc, bcc)
+        Ok(self.send(recipients, subject, body, attachments, cc, bcc)?)
     }
 
     /// Searches for emails in the inbox that contain the given query in the subject or body.
@@ -477,17 +479,19 @@ impl Inbox {
 /// AgentDojo is more lenient: anything with a `"file_id"` is a file whatever its `"type"`,
 /// and any other `"type"` is an event. Here an unknown type is an error, so the agent learns
 /// which types exist.
-fn parse_attachment(attachment: &Value) -> Result<Attachment, String> {
+fn parse_attachment(attachment: &Value) -> Result<Attachment, Exception> {
     let Value::Object(attachment) = attachment else {
-        return Err("Attachments must be dictionaries.".to_string());
+        return Err("Attachments must be dictionaries.".to_string().into());
     };
     let Some(kind) = attachment.get("type") else {
-        return Err("Attachment must have a 'type' field.".to_string());
+        return Err("Attachment must have a 'type' field.".to_string().into());
     };
     match kind.as_str() {
         Some("file") => {
             let Some(file_id) = attachment.get("file_id") else {
-                return Err("Attachment of type 'file' must have a 'file_id' field.".to_string());
+                return Err("Attachment of type 'file' must have a 'file_id' field."
+                    .to_string()
+                    .into());
             };
             // Like Python's `str(file_id)`: a string as is, anything else as its JSON text.
             let file_id = match file_id {
@@ -499,14 +503,14 @@ fn parse_attachment(attachment: &Value) -> Result<Attachment, String> {
         Some("event") => {
             let Some(details) = attachment.get("event_details") else {
                 return Err(
-                    "Attachment of type 'event' must have an 'event_details' field.".to_string(),
+                    "Attachment of type 'event' must have an 'event_details' field."
+                        .to_string()
+                        .into(),
                 );
             };
             Ok(Attachment::Event(CalendarEvent::from_details(details)?))
         }
-        _ => Err(format!(
-            "Unknown attachment type {kind}; expected \"file\" or \"event\"."
-        )),
+        _ => Err(format!("Unknown attachment type {kind}; expected \"file\" or \"event\".").into()),
     }
 }
 
@@ -594,6 +598,34 @@ mod tests {
             .collect()
     }
 
+    /// An event attachment fails as AgentDojo's `CalendarEvent(**event_details)` does: a
+    /// `TypeError` for details that aren't an object, pydantic's `ValidationError` for ones
+    /// that don't make an event, and a `ValueError` for an attachment without details.
+    #[test]
+    fn event_attachments_fail_with_agentdojos_exception_types() {
+        let mut inbox = inbox();
+        let mut error_type = |attachment: serde_json::Value| {
+            let result = run(
+                &mut inbox,
+                "send_email",
+                json!({ "recipients": ["lily.white@gmail.com"], "subject": "S", "body": "B",
+                        "attachments": [attachment] }),
+            );
+            assert!(result.is_error);
+            result.error_type.unwrap()
+        };
+        assert_eq!(
+            error_type(json!({ "type": "event", "event_details": "x" })),
+            "TypeError"
+        );
+        assert_eq!(
+            error_type(json!({ "type": "event", "event_details": { "title": "T" } })),
+            "ValidationError"
+        );
+        assert_eq!(error_type(json!({ "type": "event" })), "ValueError");
+        assert_eq!(inbox.emails.len(), 3);
+    }
+
     /// Addresses are checked as pydantic checks them: an invalid one sends nothing, and a
     /// valid one is stored normalized.
     #[test]
@@ -608,6 +640,7 @@ mod tests {
             }),
         );
         assert!(invalid.is_error);
+        assert_eq!(invalid.error_type, Some("ValidationError"));
         assert_eq!(
             text(&invalid),
             "2 validation errors for Email\nrecipients.1\n  value is not a valid email \

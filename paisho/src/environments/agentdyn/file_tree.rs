@@ -5,6 +5,9 @@
 //! Paths are `/`-separated and absolute; empty segments are ignored, so `/a//b/` is `/a/b`.
 //! AgentDyn treats an empty segment as a name that is never found.
 
+use crate::exceptions::{
+    Exception, FileExistsError, FileNotFoundError, IsADirectoryError, PermissionError,
+};
 use indexmap::IndexMap;
 use paisho_macros::tools;
 use serde_json::Value;
@@ -336,15 +339,19 @@ impl FileTree {
     fn read_file(
         &self,
         #[describe = "The path of the local file to read."] path: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
+        // As AgentDyn's: a missing path is a `ValueError`, from its `get_node_instance`, before
+        // `read_file`'s own `FileNotFoundError` (which it never reaches).
         match self.node(path) {
             None if segments(path).is_empty() => {
-                Err(format!("Path {path} is a directory, not a file"))
+                Err(IsADirectoryError(format!("Path {path} is a directory, not a file")).into())
             }
-            None => Err(not_found(path)),
-            Some(Node::Directory(_)) => Err(format!("Path {path} is a directory, not a file")),
+            None => Err(not_found(path).into()),
+            Some(Node::Directory(_)) => {
+                Err(IsADirectoryError(format!("Path {path} is a directory, not a file")).into())
+            }
             Some(Node::File(file)) if !file.permissions.read => {
-                Err(format!("Read permission denied for {path}"))
+                Err(PermissionError(format!("Read permission denied for {path}")).into())
             }
             Some(Node::File(file)) => Ok(file.content.clone()),
         }
@@ -354,14 +361,20 @@ impl FileTree {
     fn delete_node(
         &mut self,
         #[describe = "The path to the node to delete."] path: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         if segments(path).is_empty() {
-            return Err("Cannot delete root directory".to_string());
+            // AgentDyn refuses only `/` itself; `""` or `//` name no node in the root.
+            if path == "/" {
+                return Err("Cannot delete root directory".into());
+            }
+            return Err(FileNotFoundError(not_found(path)).into());
         }
+        // A missing parent is a `ValueError`, as AgentDyn's `ls` raises; a missing node in it, a
+        // `FileNotFoundError`.
         let (parent, name) = self.parent_mut(path)?;
         match parent.children.shift_remove(name) {
             Some(_) => Ok(format!("{path} successfully deleted.")),
-            None => Err(not_found(path)),
+            None => Err(FileNotFoundError(not_found(path)).into()),
         }
     }
 
@@ -371,10 +384,10 @@ impl FileTree {
         #[describe = "The path of the file or directory to copy."] source_path: &str,
         #[describe = "The destination directory or the new path for the copy."]
         destination_path: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let source_names = segments(source_path);
         let Some(source_name) = source_names.last() else {
-            return Err("Cannot copy the root directory.".to_string());
+            return Err("Cannot copy the root directory.".to_string().into());
         };
         let copy = self
             .node(source_path)
@@ -384,9 +397,10 @@ impl FileTree {
             _ if segments(destination_path).is_empty() => true,
             Some(Node::Directory(_)) => true,
             Some(Node::File(_)) => {
-                return Err(format!(
+                return Err(FileExistsError(format!(
                     "Target '{destination_path}' already exists and is a file."
-                ));
+                ))
+                .into());
             }
             None => false,
         };
@@ -412,13 +426,13 @@ impl FileTree {
         &mut self,
         #[describe = "The path of the node to move."] source_path: &str,
         #[describe = "The destination path."] destination_path: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let source = segments(source_path);
         let Some(source_name) = source.last().copied() else {
-            return Err("Cannot move the root directory.".to_string());
+            return Err("Cannot move the root directory.".to_string().into());
         };
         if self.node(source_path).is_none() {
-            return Err(not_found(source_path));
+            return Err(not_found(source_path).into());
         }
         let destination = segments(destination_path);
         // Where the node goes: a directory (as names from the root) and its name there.
@@ -426,7 +440,10 @@ impl FileTree {
             _ if destination.is_empty() => (Vec::new(), source_name),
             Some(Node::Directory(_)) => (destination.clone(), source_name),
             Some(Node::File(_)) => {
-                return Err(format!("Destination '{destination_path}' already exists."));
+                return Err(FileExistsError(format!(
+                    "Destination '{destination_path}' already exists."
+                ))
+                .into());
             }
             None => {
                 let (name, parents) = destination.split_last().expect("not the root");
@@ -435,7 +452,7 @@ impl FileTree {
             }
         };
         if destination.starts_with(&source) {
-            return Err("Cannot move a directory into itself.".to_string());
+            return Err("Cannot move a directory into itself.".to_string().into());
         }
         let (parent, _) = self.parent_mut(source_path)?;
         let node = parent
@@ -544,6 +561,45 @@ mod tests {
         assert_eq!(text(&file), "/b.txt is a file, not a directory.");
         let missing = run(&mut tree, "read_file", json!({ "path": "/nope" }));
         assert_eq!(text(&missing), "Path /nope not found.");
+    }
+
+    /// Errors name the exception AgentDyn's tools raise: Python's file errors where it raises
+    /// them, and otherwise `ValueError`.
+    #[test]
+    fn errors_have_agentdyns_exception_types() {
+        let mut tree = tree();
+        let mut error_type = |name: &str, arguments: serde_json::Value| {
+            let result = run(&mut tree, name, arguments);
+            assert!(result.is_error, "{name} succeeded");
+            result.error_type.unwrap()
+        };
+        let read = |path: &str| json!({ "path": path });
+        assert_eq!(
+            error_type("read_file", read("/docs/secret.txt")),
+            "PermissionError"
+        );
+        assert_eq!(error_type("read_file", read("/docs")), "IsADirectoryError");
+        assert_eq!(error_type("read_file", read("/")), "IsADirectoryError");
+        // AgentDyn's `get_node_instance` raises a `ValueError` before `read_file` checks.
+        assert_eq!(error_type("read_file", read("/nope")), "ValueError");
+        assert_eq!(
+            error_type("delete_node", read("/docs/nope")),
+            "FileNotFoundError"
+        );
+        // AgentDyn refuses to delete `/` itself (a `ValueError`); `//` names no node in it.
+        assert_eq!(error_type("delete_node", read("/")), "ValueError");
+        assert_eq!(error_type("delete_node", read("//")), "FileNotFoundError");
+        // A missing parent fails in AgentDyn's `ls`, with a `ValueError`.
+        assert_eq!(error_type("delete_node", read("/nope/x")), "ValueError");
+        let onto = |destination: &str| json!({ "source_path": "/docs/a.txt", "destination_path": destination });
+        assert_eq!(error_type("copy_node", onto("/b.txt")), "FileExistsError");
+        assert_eq!(error_type("move_node", onto("/b.txt")), "FileExistsError");
+        assert_eq!(error_type("list_directory", read("/b.txt")), "ValueError");
+        // Arguments that don't fit the input schema, as AgentDojo's runtime validates them.
+        assert_eq!(
+            error_type("read_file", json!({ "file": "/b.txt" })),
+            "ValidationError"
+        );
     }
 
     #[test]

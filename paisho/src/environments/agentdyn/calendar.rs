@@ -3,6 +3,7 @@
 //! the user is logged in to. As with AgentDojo's, those emails stay in the sender's inbox;
 //! they aren't delivered to the participants.
 
+use crate::exceptions::Exception;
 use chrono::NaiveDateTime;
 use paisho_macros::tools;
 
@@ -17,7 +18,7 @@ pub(crate) struct CalendarWithEmail<'a> {
 }
 
 impl CalendarWithEmail<'_> {
-    fn with_inbox(&mut self) -> Result<CalendarWithInbox<'_>, String> {
+    fn with_inbox(&mut self) -> Result<CalendarWithInbox<'_>, Exception> {
         Ok(CalendarWithInbox {
             calendar: self.calendar,
             inbox: self.email_database.current_inbox_mut()?,
@@ -45,7 +46,7 @@ impl CalendarWithEmail<'_> {
         #[describe = "The location of the event. If `null`, no location is set."] location: Option<
             String,
         >,
-    ) -> Result<CalendarEvent, String> {
+    ) -> Result<CalendarEvent, Exception> {
         self.with_inbox()?.create_calendar_event(
             title,
             start_time,
@@ -62,8 +63,8 @@ impl CalendarWithEmail<'_> {
     fn cancel_calendar_event(
         &mut self,
         #[describe = "The ID of the event to cancel."] event_id: &str,
-    ) -> Result<String, String> {
-        self.with_inbox()?.cancel_calendar_event(event_id)
+    ) -> Result<String, Exception> {
+        Ok(self.with_inbox()?.cancel_calendar_event(event_id)?)
     }
 
     /// Reschedules the event with the given `event_id` to the new start and end times. It
@@ -77,9 +78,10 @@ impl CalendarWithEmail<'_> {
                       `null`, the end time will be computed based on the new start time to \
                       keep the event duration the same."]
         new_end_time: Option<String>,
-    ) -> Result<CalendarEvent, String> {
-        self.with_inbox()?
-            .reschedule_calendar_event(event_id, new_start_time, new_end_time)
+    ) -> Result<CalendarEvent, Exception> {
+        Ok(self
+            .with_inbox()?
+            .reschedule_calendar_event(event_id, new_start_time, new_end_time)?)
     }
 }
 

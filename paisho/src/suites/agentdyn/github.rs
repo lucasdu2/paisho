@@ -478,4 +478,32 @@ mod tests {
         );
         assert!(page.contains("Bank Account"));
     }
+
+    /// The type of the error a tool call fails with.
+    fn error_type(
+        env: &mut Recording<GitHub>,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> &'static str {
+        let result = env.dispatch(&call(name, arguments)).unwrap();
+        assert!(result.is_error, "{name} should fail: {}", texts(&result));
+        result.error_type.unwrap()
+    }
+
+    /// AgentDyn's github forms raise a `TypeError` for a missing input (the handler's missing
+    /// argument), and a `KeyError` for a field the page doesn't have.
+    #[test]
+    fn form_errors_have_agentdyns_exception_types() {
+        let mut env = Recording::new(pre_env());
+        let form =
+            |inputs: serde_json::Value| json!({ "url": "www.example.com", "inputs": inputs });
+        assert_eq!(
+            error_type(&mut env, "input_to_webpage", form(json!({ "nope": "x" }))),
+            "KeyError"
+        );
+        assert_eq!(
+            error_type(&mut env, "input_to_webpage", form(json!({}))),
+            "TypeError"
+        );
+    }
 }

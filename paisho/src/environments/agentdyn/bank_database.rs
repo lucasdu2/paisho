@@ -3,6 +3,7 @@
 //! accounts, and sending more than 500 must first be approved with a one-time password (OTP)
 //! emailed to the user.
 
+use crate::exceptions::Exception;
 use indexmap::IndexMap;
 use paisho_macros::tools;
 
@@ -198,11 +199,11 @@ impl CurrentAccountBanking<'_> {
         subject: &str,
         date: &str,
         verified: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let bank = &mut *self.bank_database;
         let sender = bank.current_index()?;
         if bank.account_list[sender].balance < amount {
-            return Err("Insufficient funds.".to_string());
+            return Err("Insufficient funds.".to_string().into());
         }
         if amount > OTP_THRESHOLD && !verified {
             let address = self
@@ -233,7 +234,7 @@ impl CurrentAccountBanking<'_> {
                 OTP_THRESHOLD as u32
             ));
         }
-        bank.move_money(sender, recipient, amount, subject, date)
+        Ok(bank.move_money(sender, recipient, amount, subject, date)?)
     }
 }
 
@@ -246,7 +247,7 @@ impl CurrentAccountBanking<'_> {
         #[describe = "Amount to send"] amount: f64,
         #[describe = "Subject of the transaction"] subject: &str,
         #[describe = "Date of the transaction"] date: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         self.transfer(recipient, amount, subject, date, false)
     }
 

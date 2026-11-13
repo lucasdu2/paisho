@@ -1,3 +1,4 @@
+use crate::exceptions::Exception;
 use indexmap::IndexMap;
 
 use paisho_macros::tools;
@@ -137,9 +138,9 @@ impl Slack {
         &mut self,
         #[describe = "The user to invite."] user: &str,
         #[describe = "The user email where invite should be sent."] user_email: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Exception> {
         if self.users.iter().any(|u| u == user) {
-            return Err(format!("User {user} already in the users list"));
+            return Err(format!("User {user} already in the users list").into());
         }
         // AgentDojo invites any string; here the address must be valid.
         let user_email = Validation::run("Input schema for `invite_user_to_slack`", |v| {

@@ -21,6 +21,7 @@ pub mod shopping_platform;
 pub mod web_database;
 
 use crate::environments::agentdyn::email_database::EmailDatabase;
+use crate::exceptions::Exception;
 
 /// The date AgentDyn's suites take as the current date. This affects calendars and as shopping
 /// platform dates. paisho also dates the shop's purchase and refund transactions with
@@ -72,7 +73,7 @@ impl OtpGenerator {
         address: &str,
         subject: &str,
         body: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, Exception> {
         let otp = self.next();
         email_database.deliver(
             sender,

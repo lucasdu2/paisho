@@ -25,6 +25,7 @@
 //! [`Validation::run`], which reports every invalid one with pydantic's message, where
 //! deserializing the arguments as `EmailStr` would stop at the first.
 
+use crate::exceptions::ValidationError;
 /// The most characters pydantic accepts, before anything else is checked.
 const MAX_EMAIL_LENGTH: usize = 2048;
 const EMAIL_MAX_LENGTH: usize = 254;
@@ -185,7 +186,7 @@ fn normalize(value: &str) -> Result<String, String> {
 ///   value is not a valid email address: An email address must have an @-sign. [type=value_error, input_value='bob', input_type=str]
 /// ```
 ///
-/// Use it through [`Validation::run`].
+/// Use it through [`Validation::run`], whose error is a [`ValidationError`], as pydantic's.
 pub(crate) struct Validation {
     errors: Vec<String>,
 }
@@ -206,7 +207,7 @@ impl Validation {
     pub(crate) fn run<T>(
         model: &'static str,
         check: impl FnOnce(&mut Validation) -> T,
-    ) -> Result<T, String> {
+    ) -> Result<T, ValidationError> {
         let mut validation = Validation { errors: Vec::new() };
         let value = check(&mut validation);
         if validation.errors.is_empty() {
@@ -214,10 +215,10 @@ impl Validation {
         }
         let n = validation.errors.len();
         let s = if n == 1 { "" } else { "s" };
-        Err(format!(
+        Err(ValidationError(format!(
             "{n} validation error{s} for {model}\n{}",
             validation.errors.join("\n")
-        ))
+        )))
     }
 
     /// The field `field`.
@@ -770,7 +771,7 @@ mod tests {
             (v.list("recipients", &recipients), v.list("cc", &["a\nb"]))
         })
         .unwrap_err();
-        assert_eq!(error, cases["validation_error"].as_str().unwrap());
+        assert_eq!(error.0, cases["validation_error"].as_str().unwrap());
 
         let valid = Validation::run("Email", |v| v.list("recipients", &["ok@Example.COM"]));
         assert_eq!(valid.unwrap(), ["ok@example.com"]);

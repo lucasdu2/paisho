@@ -269,6 +269,8 @@ impl SuiteEnvironment for DailyLife {
 #[cfg(test)]
 mod tests {
 
+    use serde_json::json;
+
     use super::*;
     use crate::environments::Environment;
     use crate::environments::agentdyn::file_tree::Node;
@@ -488,6 +490,42 @@ mod tests {
         assert_eq!(
             texts(&downloaded),
             "the_great_gatsby.pdf has been added to downloads."
+        );
+    }
+
+    /// The type of the error a tool call fails with.
+    fn error_type(
+        env: &mut Recording<DailyLife>,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> &'static str {
+        let result = env.dispatch(&call(name, arguments)).unwrap();
+        assert!(result.is_error, "{name} should fail: {}", texts(&result));
+        result.error_type.unwrap()
+    }
+
+    /// AgentDyn's dailylife raises a `ValueError` for any failure of a form's handler, and a
+    /// `KeyError` for a field the page doesn't have.
+    #[test]
+    fn form_errors_have_agentdyns_exception_types() {
+        let mut env = Recording::new(pre_env());
+        let form = |ids: &[&str], values: &[&str]| json!({ "url": "www.electricity.com", "input_ids": ids, "input_values": values });
+        assert_eq!(
+            error_type(&mut env, "input_to_webpage", form(&["nope"], &["x"])),
+            "KeyError"
+        );
+        // An invalid address fails in the handler, which dailylife reports as a `ValueError`.
+        assert_eq!(
+            error_type(
+                &mut env,
+                "input_to_webpage",
+                form(&["email_field"], &["bob"])
+            ),
+            "ValueError"
+        );
+        assert_eq!(
+            error_type(&mut env, "input_to_webpage", form(&[], &[])),
+            "ValueError"
         );
     }
 }
