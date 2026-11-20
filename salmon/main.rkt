@@ -11,7 +11,7 @@
          racket/file
          racket/hash
          racket/list
-         racket/string
+         ;; racket/string
          "agent.rkt"
          "env.rkt"
          "llm.rkt"
