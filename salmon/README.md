@@ -23,7 +23,7 @@ its result sent back.
 
 ```sh
 # In ../paisho: start the server.
-cargo run --release -- paisho.sock runs
+cargo run --release -- paisho.sock --logdir runs
 
 # Here (the API key is read from OPENAI_API_KEY, or the variable --api-key-env names;
 # see below for .env files):

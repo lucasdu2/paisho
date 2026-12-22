@@ -43,7 +43,7 @@
   (define socket (format "salmon-test-~a-~a.sock" (getpid) (random 1000000)))
   (define logdir (make-temporary-directory))
   (define-values (server _stdout _stdin stderr)
-    (subprocess #f #f #f (build-path crate "target" "debug" "paisho") socket logdir))
+    (subprocess #f #f #f (build-path crate "target" "debug" "paisho") socket "--logdir" logdir))
   (dynamic-wind
    void
    (lambda ()

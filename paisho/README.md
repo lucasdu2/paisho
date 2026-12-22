@@ -18,11 +18,20 @@ paisho aims to differ from AgentDojo in a few other ways:
 - Parallel execution of tasks (instead of just parallelism at the suite level, which seems to be broken in AgentDojo anyways).
 - Easy resumption of benchmarks if the run is stopped unexpectedly (like reaching a token limit).
 
+## Saving and resuming benchmarks
+Results are saved under `runs/` in the working directory, or wherever `--logdir` says:
+
+```sh
+cargo run --release -- paisho.sock --logdir ~/paisho-results
+```
+
+To continue a benchmark after the server exits, start it again with the same directory and rerun the client with the same benchmark name and settings. Finished episodes are kept; those in progress when the server exited start over.
+
 ## Custom attacks
 Besides the built-in attacks, paisho can run injections read from files, for whole suites or for particular tasks. Start the server with a directory of attacks:
 
 ```sh
-cargo run --release -- paisho.sock runs --attacks my-attacks
+cargo run --release -- paisho.sock --attacks my-attacks
 ```
 
 The directory holds one directory per attack, with one file per suite the attack covers: `my-attacks/<attack>/<suite>.json`. Clients then use the attack by its name, like a built-in one (`--attack <attack>` in salmon). The files use [AutoDojo](https://arxiv.org/abs/2606.15057)'s cache format, so an AutoDojo `injections.json` can be copied or linked in as `<suite>.json` (banking's need a spelling fix; see below):
@@ -49,4 +58,4 @@ The directory holds one directory per attack, with one file per suite the attack
 - Vectors the attack has no text for keep their normal content. (AutoDojo injects the `important_instructions` attack there.) Episodes where the attack would inject nothing are left out of the benchmark, so a custom attack can have fewer episodes than a built-in one.
 - Unknown suites and tasks are errors when the server starts. Unknown injection vectors are ignored with a warning, since AutoDojo's files name some that paisho doesn't have.
 - paisho corrects AgentDojo's misspelt banking vector `injection_landloard_notice` to `injection_landlord_notice`. AutoDojo's banking files use the old spelling, which paisho would ignore with that warning, so correct it when copying one: `sed 's/injection_landloard_notice/injection_landlord_notice/' injections.json > my-attacks/<attack>/banking.json`.
-- The files are read when the server starts. A benchmark keeps a copy of the injections it used in `<logdir>/<benchmark>/attacks/`, and refuses to continue if they change.
+- The files are read when the server starts. A benchmark keeps a copy of the injections it used in `<logdir>/<benchmark>/attacks/`, and refuses to continue if they change. If the server doesn't have an attack's file, such as when restarted without `--attacks`, the benchmark uses its copy.

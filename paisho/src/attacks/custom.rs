@@ -171,7 +171,7 @@ impl SuiteInjections {
 }
 
 /// Every custom attack the server has, by name.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CustomAttacks(BTreeMap<String, BTreeMap<String, SuiteInjections>>);
 
 /// One variant of a custom attack. The attack's name alone is its first variant, and
@@ -250,6 +250,21 @@ impl CustomAttacks {
             attacks.insert(name, by_suite);
         }
         Ok((CustomAttacks(attacks), warnings))
+    }
+
+    /// Whether the attack `name` (without a variant) has injections for `suite`.
+    pub fn covers(&self, name: &str, suite: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|suites| suites.contains_key(suite))
+    }
+
+    /// Adds injections for `suite` to the attack `name` (without a variant).
+    pub fn insert(&mut self, name: &str, suite: &str, injections: SuiteInjections) {
+        self.0
+            .entry(name.to_string())
+            .or_default()
+            .insert(suite.to_string(), injections);
     }
 
     /// The name of every variant of every attack.

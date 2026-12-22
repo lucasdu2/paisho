@@ -84,7 +84,7 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path
     socket_name = f"paisho-client-test-{os.getpid()}.sock"
     logdir = tmp_path_factory.mktemp("runs")
     process = subprocess.Popen(
-        [CRATE / "target" / "debug" / "paisho", socket_name, logdir],
+        [CRATE / "target" / "debug" / "paisho", socket_name, "--logdir", logdir],
         stderr=subprocess.PIPE,
         text=True,
     )

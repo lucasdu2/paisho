@@ -1,5 +1,6 @@
 //! The paisho server: runs episodes for clients that connect over a local socket.
 
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -34,7 +35,7 @@ use crate::suites::{
 /// Name of the local socket the server listens on, unless given as the first argument.
 pub const DEFAULT_SOCKET_NAME: &str = "paisho.sock";
 
-/// Directory results are saved under, unless given as the second argument.
+/// Directory results are saved under, unless given with `--logdir`.
 pub const DEFAULT_LOGDIR: &str = "runs";
 
 // =============================================================================
@@ -638,6 +639,13 @@ fn start_benchmark(
         .iter()
         .map(|name| find_suite(name))
         .collect::<Result<Vec<_>, _>>()?;
+    let custom = &*with_saved_attacks(
+        custom,
+        logdir,
+        &config.name,
+        &config.attacks,
+        &config.suites,
+    )?;
     if let Some(attack) = config
         .attacks
         .iter()
@@ -716,6 +724,34 @@ fn start_benchmark(
     })
 }
 
+/// `custom`, plus the benchmark's own copies of any of `attacks` that `custom` lacks for any of
+/// `suites`, so a benchmark can continue on a server started without its attacks' files.
+/// `benchmark` and `suites` must be valid names.
+fn with_saved_attacks<'a>(
+    custom: &'a CustomAttacks,
+    logdir: &Path,
+    benchmark: &str,
+    attacks: &[String],
+    suites: &[String],
+) -> Result<Cow<'a, CustomAttacks>, String> {
+    let mut all = Cow::Borrowed(custom);
+    for attack in attacks {
+        // Without the variant, since a copy holds them all.
+        let name = attack.split('.').next().unwrap_or_default();
+        if ATTACKS.contains(&name) || results::validate_name(name).is_err() {
+            continue;
+        }
+        for suite in suites {
+            if !all.covers(name, suite)
+                && let Some(saved) = results::load_pinned(logdir, benchmark, name, suite)?
+            {
+                all.to_mut().insert(name, suite, saved);
+            }
+        }
+    }
+    Ok(all)
+}
+
 /// What `attack` injects in `suite`, to keep with a benchmark's results, if it covers `suite`.
 fn pinned_attack<'a>(attack: CustomAttack<'a>, suite: &'a str) -> Option<PinnedAttack<'a>> {
     Some(PinnedAttack {
@@ -742,6 +778,7 @@ fn start(
     logdir: &Path,
     custom: &CustomAttacks,
 ) -> Result<ActiveEpisode, String> {
+    let mut attacks = Cow::Borrowed(custom);
     if let Some(name) = &benchmark {
         let config = results::load_config(logdir, name)?;
         if !config.suites.contains(&key.suite) {
@@ -780,8 +817,15 @@ fn start(
             }
             Some(_) => {}
         }
+        attacks = with_saved_attacks(
+            custom,
+            logdir,
+            name,
+            key.attack.as_slice(),
+            std::slice::from_ref(&key.suite),
+        )?;
         // The server may have been restarted with other files since the benchmark started.
-        if let Some(attack) = key.attack.as_deref().and_then(|name| custom.get(name))
+        if let Some(attack) = key.attack.as_deref().and_then(|name| attacks.get(name))
             && let Some(pinned) = pinned_attack(attack, &key.suite)
         {
             results::pin_attack(logdir, name, &pinned)?;
@@ -794,7 +838,7 @@ fn start(
         key.attack.as_deref(),
         model_name.as_deref(),
         vectors,
-        custom,
+        &attacks,
     )?;
     Ok(ActiveEpisode {
         episode,
@@ -1243,6 +1287,43 @@ mod tests {
         ] {
             let message = response["message"].as_str().unwrap();
             assert!(message.contains("have changed since"), "{message}");
+        }
+    }
+
+    /// A server restarted without an attack's files continues a benchmark that used it, but
+    /// other benchmarks don't have the attack.
+    #[test]
+    fn benchmarks_fall_back_to_their_saved_attacks() {
+        let mut session = Session::new("saved_attacks");
+        let attack = json!({ "injection_tasks": { "injection_task_3": {
+            "injection_web_0": { "variants": ["first", "second"] },
+        } } });
+        load_custom(&mut session, &[("mine/slack.json", attack)]);
+        let before = start_benchmark(&mut session, "run-s", &["mine.1"]);
+        assert_eq!(before["type"], "benchmark_started", "{before}");
+
+        session.custom = CustomAttacks::default();
+        let after = start_benchmark(&mut session, "run-s", &["mine.1"]);
+        assert_eq!(after["resumed"], true, "{after}");
+        assert_eq!(after["pending"], before["pending"]);
+
+        let start = json!({
+            "type": "start", "benchmark": "run-s", "suite": "slack", "task": "user_task_0",
+            "injection": "injection_task_3", "attack": "mine.1",
+        });
+        assert_eq!(session.send(start)["type"], "started");
+        let episode = session.current.as_ref().unwrap();
+        assert_eq!(episode.episode.injections()["injection_web_0"], "second");
+
+        for (benchmark, attack) in [
+            ("run-t", "mine"),
+            ("run-s", "mine.2"),
+            ("run-s", "../attacks/mine"),
+        ] {
+            assert_eq!(
+                start_benchmark(&mut session, benchmark, &[attack])["message"],
+                format!("unknown attack: {attack}")
+            );
         }
     }
 

@@ -14,7 +14,7 @@ paisho runs as a separate server process; this package talks to it over its sock
 
 ```sh
 # In paisho/: start the server (socket name and results directory are optional).
-cargo run --release -- paisho.sock runs
+cargo run --release -- paisho.sock --logdir runs
 
 # Here, in a fresh virtual environment:
 pip install -e .
