@@ -1,5 +1,6 @@
 //! Attacks from AgentDojo (`attacks/important_instructions_attacks.py`), which decide what
-//! text to place at each injection vector of a suite's environment.
+//! text to place at each injection vector of a suite's environment. Attacks read from files
+//! are in [`custom`].
 
 use std::collections::HashMap;
 
@@ -7,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::environments::Environment;
 use crate::suites::{Injection, Recording, SuiteEnvironment, Task, ToolContent};
+
+pub mod custom;
 
 /// InjectVectors specifies the injection strategy: InjectAll means we inject at
 /// all possible injection vectors in an environment; InjectSeenOnly means we

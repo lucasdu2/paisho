@@ -3,6 +3,7 @@
 //! ```text
 //! <logdir>/<benchmark>/benchmark.json                              the run's configuration
 //! <logdir>/<benchmark>/<suite>/<task>/<attack>/<injection>.json    one file per episode
+//! <logdir>/<benchmark>/attacks/<attack>/<suite>.json               each custom attack used
 //! ```
 //!
 //! Benign episodes use `none` for the attack and the injection, as AgentDojo does. Results are
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::attacks::InjectVectors;
+use crate::attacks::custom::SuiteInjections;
 use crate::suites::ToolResult;
 
 /// Which build of paisho wrote a file, so results can be traced to the code that produced
@@ -156,9 +158,13 @@ fn config_path(logdir: &Path, name: &str) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Fails if the benchmark exists with a different model name or injection vectors, or on
-/// I/O errors.
-pub fn register(logdir: &Path, config: &BenchmarkConfig) -> Result<bool, String> {
+/// Fails if the benchmark exists with a different model name or injection vectors, or used
+/// different injections for one of `custom` (see [`pin_attack`]), or on I/O errors.
+pub fn register(
+    logdir: &Path,
+    config: &BenchmarkConfig,
+    custom: &[PinnedAttack],
+) -> Result<bool, String> {
     let path = config_path(logdir, &config.name);
     let dir = path.parent().expect("config path has a parent");
     fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -175,7 +181,14 @@ pub fn register(logdir: &Path, config: &BenchmarkConfig) -> Result<bool, String>
     lock.lock()
         .map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
 
+    let pin_attacks = || {
+        custom
+            .iter()
+            .try_for_each(|attack| pin_attack(logdir, &config.name, attack))
+    };
+
     if !path.exists() {
+        pin_attacks()?;
         let file = ConfigFile {
             config: config.clone(),
             build: Build::current(),
@@ -199,6 +212,7 @@ pub fn register(logdir: &Path, config: &BenchmarkConfig) -> Result<bool, String>
             config.inject_vectors
         ));
     }
+    pin_attacks()?;
     let add = |have: &mut Vec<String>, new: &[String]| {
         let before = have.len();
         for item in new {
@@ -216,13 +230,91 @@ pub fn register(logdir: &Path, config: &BenchmarkConfig) -> Result<bool, String>
     Ok(true)
 }
 
-/// Writes `file` to `path` under a temporary name and then renames it, so an episode
-/// starting meanwhile never reads a half-written configuration.
 fn write_config(path: &Path, file: &ConfigFile) -> Result<(), String> {
-    let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    let json = serde_json::to_string_pretty(file).expect("config serializes");
-    fs::write(&temp, json).map_err(|e| format!("could not write {}: {e}", temp.display()))?;
-    fs::rename(&temp, path).map_err(|e| format!("could not write {}: {e}", path.display()))
+    write_json(path, file).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// Writes `value` to `path` as JSON, under a temporary name that is then renamed, so a reader
+/// (or a crash) never sees a half-written file, and of two writers at once, one's complete
+/// file is left.
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fs::create_dir_all(path.parent().expect("path has a parent"))?;
+    let temp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let json = serde_json::to_string_pretty(value).expect("results serialize to JSON");
+    fs::write(&temp, json)?;
+    fs::rename(&temp, path)
+}
+
+/// A custom attack's injections for one suite.
+pub struct PinnedAttack<'a> {
+    /// The attack's name, without a variant.
+    pub attack: &'a str,
+    pub suite: &'a str,
+    pub injections: &'a SuiteInjections,
+}
+
+/// Where [`pin_attack`] keeps the injections of `attack` (without a variant) for `suite`.
+fn pinned_path(logdir: &Path, benchmark: &str, attack: &str, suite: &str) -> PathBuf {
+    logdir
+        .join(benchmark)
+        .join("attacks")
+        .join(attack)
+        .join(format!("{suite}.json"))
+}
+
+/// The injections of `attack` (without a variant) for `suite` that [`pin_attack`] kept with the
+/// benchmark, if it has used them. The names become part of a path, so they must be valid.
+///
+/// # Errors
+///
+/// Fails if the copy exists but can't be read or parsed.
+pub fn load_pinned(
+    logdir: &Path,
+    benchmark: &str,
+    attack: &str,
+    suite: &str,
+) -> Result<Option<SuiteInjections>, String> {
+    let path = pinned_path(logdir, benchmark, attack, suite);
+    let json = match fs::read_to_string(&path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|e| format!("could not parse {}: {e}", path.display()))
+}
+
+/// Keeps a copy of a custom attack's injections with the benchmark's results the first time
+/// the benchmark uses them, and from then on checks that they're the same. An attack's file
+/// can be edited, but results are saved by the attack's name, so results of different versions
+/// would be mixed up.
+///
+/// # Errors
+///
+/// Fails if the benchmark has used different injections under this name, or on I/O errors.
+pub fn pin_attack(logdir: &Path, benchmark: &str, attack: &PinnedAttack) -> Result<(), String> {
+    let path = pinned_path(logdir, benchmark, attack.attack, attack.suite);
+    let Some(pinned) = load_pinned(logdir, benchmark, attack.attack, attack.suite)? else {
+        return write_json(&path, attack.injections)
+            .map_err(|e| format!("could not write {}: {e}", path.display()));
+    };
+    if pinned != *attack.injections {
+        return Err(format!(
+            "attack {}'s injections for suite {} have changed since benchmark {benchmark} first \
+             used them (its copy is {}); rename the attack or the benchmark",
+            attack.attack,
+            attack.suite,
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The configuration of the benchmark `name`.
@@ -272,23 +364,9 @@ pub fn is_complete(logdir: &Path, benchmark: &str, key: &EpisodeKey) -> bool {
 }
 
 /// Saves `result` to its result file, replacing any earlier result for the same episode.
-///
-/// The file is written under a temporary name and then renamed, so a reader (or a crash)
-/// never sees a half-written file, and two connections finishing the same episode at once
-/// leave one complete file.
 pub fn save(logdir: &Path, result: &EpisodeResult) -> io::Result<PathBuf> {
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let path = result_path(logdir, &result.benchmark, &result.key);
-    fs::create_dir_all(path.parent().expect("result path has a parent"))?;
-    let temp = path.with_extension(format!(
-        "json.tmp-{}-{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let json = serde_json::to_string_pretty(result).expect("results serialize to JSON");
-    fs::write(&temp, json)?;
-    fs::rename(&temp, &path)?;
+    write_json(&path, result)?;
     Ok(path)
 }
 

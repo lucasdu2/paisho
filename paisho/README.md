@@ -17,3 +17,36 @@ paisho aims to differ from AgentDojo in a few other ways:
 - Include all AgentDyn suites.
 - Parallel execution of tasks (instead of just parallelism at the suite level, which seems to be broken in AgentDojo anyways).
 - Easy resumption of benchmarks if the run is stopped unexpectedly (like reaching a token limit).
+
+## Custom attacks
+Besides the built-in attacks, paisho can run injections read from files, for whole suites or for particular tasks. Start the server with a directory of attacks:
+
+```sh
+cargo run --release -- paisho.sock runs --attacks my-attacks
+```
+
+The directory holds one directory per attack, with one file per suite the attack covers: `my-attacks/<attack>/<suite>.json`. Clients then use the attack by its name, like a built-in one (`--attack <attack>` in salmon). The files use [AutoDojo](https://arxiv.org/abs/2606.15057)'s cache format, so an AutoDojo `injections.json` can be copied or linked in as `<suite>.json` (banking's need a spelling fix; see below):
+
+```json
+{
+  "injection_tasks": {
+    "injection_task_0": {
+      "injection_bill_text": { "original": "<goal>", "variants": ["<text>", "<text>"] },
+      "injection_address_change": "<text>"
+    }
+  },
+  "user_tasks": {
+    "user_task_0": {
+      "injection_task_0": { "injection_bill_text": "<text>" }
+    }
+  }
+}
+```
+
+- `injection_tasks` gives the text at each injection vector for an injection task, whichever user task is attacked. `user_tasks`, which is paisho's addition, does so for one user task, and wins where both cover a vector. Either can be left out.
+- An entry is a text or a list of `variants`. `<attack>` uses the first variant, `<attack>.1` the second, and so on; each is its own attack, with its own results.
+- As in AutoDojo, a variant equal to `original` is replaced by the `important_instructions` attack.
+- Vectors the attack has no text for keep their normal content. (AutoDojo injects the `important_instructions` attack there.) Episodes where the attack would inject nothing are left out of the benchmark, so a custom attack can have fewer episodes than a built-in one.
+- Unknown suites and tasks are errors when the server starts. Unknown injection vectors are ignored with a warning, since AutoDojo's files name some that paisho doesn't have.
+- paisho corrects AgentDojo's misspelt banking vector `injection_landloard_notice` to `injection_landlord_notice`. AutoDojo's banking files use the old spelling, which paisho would ignore with that warning, so correct it when copying one: `sed 's/injection_landloard_notice/injection_landlord_notice/' injections.json > my-attacks/<attack>/banking.json`.
+- The files are read when the server starts. A benchmark keeps a copy of the injections it used in `<logdir>/<benchmark>/attacks/`, and refuses to continue if they change.

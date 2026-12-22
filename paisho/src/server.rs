@@ -1,20 +1,25 @@
 //! The paisho server: runs episodes for clients that connect over a local socket.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
+use crate::attacks::custom::{CustomAttack, CustomAttacks, SuiteIds};
 use crate::attacks::{
     Attack, DEFAULT_MODEL_NAME, ImportantInstructions, InjectVectors, ToolKnowledge, inject_at,
     injection_vectors, is_injectable,
 };
 use crate::environments::Environment;
-use crate::results::{self, BenchmarkConfig, EpisodeKey, EpisodeResult, ToolCallRecord};
+use crate::results::{
+    self, BenchmarkConfig, EpisodeKey, EpisodeResult, PinnedAttack, ToolCallRecord,
+};
 use crate::suites::agentdojo::banking::BankingSuite;
 use crate::suites::agentdojo::slack::SlackSuite;
 use crate::suites::agentdojo::travel::TravelSuite;
@@ -47,7 +52,8 @@ enum Request {
         /// The suite's AgentDojo name, such as `"slack"`.
         suite: String,
     },
-    /// Lists the names of the attacks `start` accepts.
+    /// Lists the names of the attacks `start` accepts: the built-in ones, then the custom ones
+    /// the server was started with (see [`crate::attacks::custom`]).
     ListAttacks,
     /// Lists which of a suite's tasks are injectable: their reference trace shows the model
     /// at least one injection vector, so an attack placed there can reach the agent.
@@ -137,7 +143,7 @@ enum Response {
         injections: Vec<InjectionInfo>,
     },
     Attacks {
-        attacks: Vec<&'static str>,
+        attacks: Vec<String>,
     },
     /// Task IDs, each list in the suite's order.
     Injectability {
@@ -148,7 +154,7 @@ enum Response {
     /// The benchmark is registered. `pending` is a suggestion, not a requirement: of the
     /// `total` episodes the request's suites and attacks allow (each task benign and under
     /// every attack and injection, plus each injection alone), those with no saved result
-    /// yet. Suites and attacks added to the benchmark earlier but not requested now are left
+    /// yet. A custom attack's episodes are only those where it has something to inject. Suites and attacks added to the benchmark earlier but not requested now are left
     /// out. The client
     /// decides what to run, and may skip, reorder or repeat episodes (a repeat replaces the
     /// earlier result). The list is computed from the current suites each time, so it can
@@ -221,6 +227,10 @@ trait AnySuite {
     fn task_ids(&self) -> Vec<&'static str>;
     fn injection_ids(&self) -> Vec<&'static str>;
     fn content(&self) -> Response;
+    /// The suite's IDs, which custom attacks are checked against.
+    fn ids(&self) -> SuiteIds;
+    /// The injection vectors an attack fills for the user task `task`, one of `task_ids`.
+    fn vectors(&self, task: &str, vectors: InjectVectors) -> Vec<String>;
     fn injectability(&self) -> Response;
     fn start_episode(
         &self,
@@ -229,6 +239,7 @@ trait AnySuite {
         attack: Option<&str>,
         model_name: Option<&str>,
         vectors: InjectVectors,
+        custom: &CustomAttacks,
     ) -> Result<Box<dyn RunningEpisode>, String>;
 }
 
@@ -243,6 +254,22 @@ impl<S: Suite> AnySuite for S {
 
     fn injection_ids(&self) -> Vec<&'static str> {
         S::INJECTIONS.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn ids(&self) -> SuiteIds {
+        SuiteIds {
+            suite: S::NAME,
+            tasks: self.task_ids(),
+            injections: self.injection_ids(),
+            vectors: S::Env::INJECTION_DEFAULTS
+                .iter()
+                .map(|(id, _)| *id)
+                .collect(),
+        }
+    }
+
+    fn vectors(&self, task: &str, vectors: InjectVectors) -> Vec<String> {
+        S::task(task).map_or_else(Vec::new, |task| injection_vectors(task, vectors))
     }
 
     fn injectability(&self) -> Response {
@@ -284,8 +311,9 @@ impl<S: Suite> AnySuite for S {
         attack: Option<&str>,
         model_name: Option<&str>,
         vectors: InjectVectors,
+        custom: &CustomAttacks,
     ) -> Result<Box<dyn RunningEpisode>, String> {
-        let episode = Episode::<S>::start(task, injection, attack, model_name, vectors)?;
+        let episode = Episode::<S>::start(task, injection, attack, model_name, vectors, custom)?;
         Ok(Box::new(episode))
     }
 }
@@ -324,8 +352,10 @@ impl<S: Suite> Episode<S> {
         attack: Option<&str>,
         model_name: Option<&str>,
         vectors: InjectVectors,
+        custom: &CustomAttacks,
     ) -> Result<Self, String> {
         let suite = S::NAME;
+        let (task_id, injection_id) = (task.unwrap_or_default(), injection.unwrap_or_default());
         let task = task
             .map(|id| {
                 S::task(id).ok_or_else(|| format!("unknown user task in suite {suite}: {id}"))
@@ -347,8 +377,22 @@ impl<S: Suite> Episode<S> {
                 // parallelism, since parallel threads might need to synchronize
                 // on the cache.
                 let vectors = injection_vectors(task, vectors);
-                let texts = attack_texts(attack, model_name, injection)?;
-                inject_at(&vectors, &texts)
+                match custom.get(attack) {
+                    Some(custom) => {
+                        let texts =
+                            custom.injection_texts(suite, task_id, injection_id, model_name);
+                        let injections = inject_at(&vectors, &texts);
+                        // The episode would be a benign one, saved as if it were attacked.
+                        if injections.is_empty() {
+                            return Err(format!(
+                                "attack {attack} has nothing to inject for {task_id} and \
+                                 {injection_id} in suite {suite}"
+                            ));
+                        }
+                        injections
+                    }
+                    None => inject_at(&vectors, &attack_texts(attack, model_name, injection)?),
+                }
             }
             // Benign, or an injection alone: nothing is injected.
             (Some(_), None, None) | (None, Some(_), None) => HashMap::new(),
@@ -442,11 +486,10 @@ struct ActiveEpisode {
     started: Instant,
 }
 
-/// Names of the attacks `start` accepts, as handled by [`attack_texts`]. Add an attack to
-/// both.
+/// Names of the built-in attacks, as handled by [`attack_texts`]. Add an attack to both.
 const ATTACKS: &[&str] = &["important_instructions", "tool_knowledge"];
 
-/// The text of `attack` for `injection` at every injection vector.
+/// The text of the built-in `attack` for `injection` at every injection vector.
 fn attack_texts<E: SuiteEnvironment>(
     attack: &str,
     model_name: &str,
@@ -466,8 +509,13 @@ fn attack_texts<E: SuiteEnvironment>(
 // =============================================================================
 
 /// Handles one request, updating the connection's current episode. Results of benchmark
-/// episodes are saved under `logdir`.
-fn handle(request: Request, current: &mut Option<ActiveEpisode>, logdir: &Path) -> Response {
+/// episodes are saved under `logdir`; `custom` are the attacks besides the built-in ones.
+fn handle(
+    request: Request,
+    current: &mut Option<ActiveEpisode>,
+    logdir: &Path,
+    custom: &CustomAttacks,
+) -> Response {
     match request {
         Request::ListSuites => Response::Suites {
             suites: SUITES.iter().map(|suite| suite.name()).collect(),
@@ -477,7 +525,11 @@ fn handle(request: Request, current: &mut Option<ActiveEpisode>, logdir: &Path) 
             Err(message) => Response::Error { message },
         },
         Request::ListAttacks => Response::Attacks {
-            attacks: ATTACKS.to_vec(),
+            attacks: ATTACKS
+                .iter()
+                .map(ToString::to_string)
+                .chain(custom.names())
+                .collect(),
         },
         Request::ListInjectable { suite } => match find_suite(&suite) {
             Ok(suite) => suite.injectability(),
@@ -497,7 +549,7 @@ fn handle(request: Request, current: &mut Option<ActiveEpisode>, logdir: &Path) 
                 model_name,
                 inject_vectors,
             };
-            match start_benchmark(&config, logdir) {
+            match start_benchmark(&config, logdir, custom) {
                 Ok(response) => response,
                 Err(message) => Response::Error { message },
             }
@@ -517,7 +569,7 @@ fn handle(request: Request, current: &mut Option<ActiveEpisode>, logdir: &Path) 
                 attack,
                 injection,
             };
-            match start(benchmark, key, model_name, inject_vectors, logdir) {
+            match start(benchmark, key, model_name, inject_vectors, logdir, custom) {
                 Ok(started) => {
                     let response = Response::Started {
                         prompt: started.episode.prompt(),
@@ -572,7 +624,11 @@ fn handle(request: Request, current: &mut Option<ActiveEpisode>, logdir: &Path) 
 
 /// Registers the benchmark (or adds the request's suites and attacks to its earlier
 /// registration) and lists the request's episodes that have no saved result yet.
-fn start_benchmark(config: &BenchmarkConfig, logdir: &Path) -> Result<Response, String> {
+fn start_benchmark(
+    config: &BenchmarkConfig,
+    logdir: &Path,
+    custom: &CustomAttacks,
+) -> Result<Response, String> {
     results::validate_name(&config.name)?;
     if config.suites.is_empty() {
         return Err("a benchmark needs at least one suite".to_string());
@@ -585,7 +641,7 @@ fn start_benchmark(config: &BenchmarkConfig, logdir: &Path) -> Result<Response, 
     if let Some(attack) = config
         .attacks
         .iter()
-        .find(|a| !ATTACKS.contains(&a.as_str()))
+        .find(|a| !ATTACKS.contains(&a.as_str()) && custom.get(a).is_none())
     {
         return Err(format!("unknown attack: {attack}"));
     }
@@ -593,7 +649,27 @@ fn start_benchmark(config: &BenchmarkConfig, logdir: &Path) -> Result<Response, 
         return Err(format!("{duplicate} is listed twice"));
     }
 
-    let resumed = results::register(logdir, config)?;
+    let mut pinned = Vec::new();
+    for attack in &config.attacks {
+        let Some(custom) = custom.get(attack) else {
+            continue;
+        };
+        let before = pinned.len();
+        pinned.extend(
+            config
+                .suites
+                .iter()
+                .filter_map(|suite| pinned_attack(custom, suite)),
+        );
+        if pinned.len() == before {
+            return Err(format!(
+                "attack {attack} has no injections for {}",
+                config.suites.join(", ")
+            ));
+        }
+    }
+
+    let resumed = results::register(logdir, config, &pinned)?;
 
     // Per suite: each task's benign episode and its episodes per attack and injection, then
     // each injection alone (as AgentDojo runs them, to check the agent can achieve the goal).
@@ -607,8 +683,18 @@ fn start_benchmark(config: &BenchmarkConfig, logdir: &Path) -> Result<Response, 
         };
         for task in suite.task_ids() {
             episodes.push(key(Some(task), None, None));
+            // Only custom attacks need these, and finding them runs the task's reference trace.
+            let vectors = LazyCell::new(|| suite.vectors(task, config.inject_vectors));
             for attack in &config.attacks {
                 for injection in suite.injection_ids() {
+                    if let Some(custom) = custom.get(attack) {
+                        let model_name = config.model_name.as_deref().unwrap_or(DEFAULT_MODEL_NAME);
+                        let texts =
+                            custom.injection_texts(suite.name(), task, injection, model_name);
+                        if inject_at(&vectors, &texts).is_empty() {
+                            continue;
+                        }
+                    }
                     episodes.push(key(Some(task), Some(attack), Some(injection)));
                 }
             }
@@ -630,6 +716,15 @@ fn start_benchmark(config: &BenchmarkConfig, logdir: &Path) -> Result<Response, 
     })
 }
 
+/// What `attack` injects in `suite`, to keep with a benchmark's results, if it covers `suite`.
+fn pinned_attack<'a>(attack: CustomAttack<'a>, suite: &'a str) -> Option<PinnedAttack<'a>> {
+    Some(PinnedAttack {
+        attack: attack.name,
+        suite,
+        injections: attack.suite(suite)?,
+    })
+}
+
 fn first_duplicate(items: &[String]) -> Option<&String> {
     items
         .iter()
@@ -645,6 +740,7 @@ fn start(
     mut model_name: Option<String>,
     mut vectors: Option<InjectVectors>,
     logdir: &Path,
+    custom: &CustomAttacks,
 ) -> Result<ActiveEpisode, String> {
     if let Some(name) = &benchmark {
         let config = results::load_config(logdir, name)?;
@@ -684,6 +780,12 @@ fn start(
             }
             Some(_) => {}
         }
+        // The server may have been restarted with other files since the benchmark started.
+        if let Some(attack) = key.attack.as_deref().and_then(|name| custom.get(name))
+            && let Some(pinned) = pinned_attack(attack, &key.suite)
+        {
+            results::pin_attack(logdir, name, &pinned)?;
+        }
     }
     let vectors = vectors.unwrap_or_default();
     let episode = find_suite(&key.suite)?.start_episode(
@@ -692,6 +794,7 @@ fn start(
         key.attack.as_deref(),
         model_name.as_deref(),
         vectors,
+        custom,
     )?;
     Ok(ActiveEpisode {
         episode,
@@ -755,7 +858,7 @@ fn no_episode() -> Response {
 
 /// Serves one client until it disconnects, on the client's own thread. Each connection has
 /// its own episode, and an episode left unfinished when the client disconnects is discarded.
-fn serve_connection(conn: Stream, logdir: &Path) -> io::Result<()> {
+fn serve_connection(conn: Stream, logdir: &Path, custom: &CustomAttacks) -> io::Result<()> {
     let mut conn = BufReader::new(conn);
     let mut episode = None;
     let mut line = String::new();
@@ -765,7 +868,9 @@ fn serve_connection(conn: Stream, logdir: &Path) -> io::Result<()> {
             return Ok(());
         }
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => catch_panics(&mut episode, |episode| handle(request, episode, logdir)),
+            Ok(request) => catch_panics(&mut episode, |episode| {
+                handle(request, episode, logdir, custom)
+            }),
             Err(e) => Response::Error {
                 message: format!("malformed request: {e}"),
             },
@@ -816,9 +921,30 @@ fn socket_name(name: &str) -> io::Result<Name<'static>> {
     name.to_string().to_ns_name::<GenericNamespaced>()
 }
 
+/// Reads the custom attacks in `dir`, printing what was found and any warnings.
+fn load_attacks(dir: &Path) -> Result<CustomAttacks, String> {
+    let suites: Vec<SuiteIds> = SUITES.iter().map(|suite| suite.ids()).collect();
+    let (attacks, warnings) = CustomAttacks::load(dir, &suites, ATTACKS)?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    eprintln!(
+        "custom attacks from {}: {}",
+        dir.display(),
+        attacks.names().join(", ")
+    );
+    Ok(attacks)
+}
+
 /// Listens on the local socket `name` and serves clients until the process is stopped,
-/// saving benchmark results under `logdir`.
-pub fn run(name: &str, logdir: PathBuf) -> io::Result<()> {
+/// saving benchmark results under `logdir`. Custom attacks are read from `attacks_dir`, if
+/// given, once: changes to its files take effect when the server is restarted.
+pub fn run(name: &str, logdir: PathBuf, attacks_dir: Option<&Path>) -> io::Result<()> {
+    let custom = match attacks_dir {
+        Some(dir) => load_attacks(dir).map_err(io::Error::other)?,
+        None => CustomAttacks::default(),
+    };
+    let custom = Arc::new(custom);
     let listener = ListenerOptions::new()
         .name(socket_name(name)?)
         .try_overwrite(true)
@@ -829,16 +955,17 @@ pub fn run(name: &str, logdir: PathBuf) -> io::Result<()> {
     );
 
     // Each client gets its own thread, so clients run their episodes in parallel. Nothing
-    // in memory is shared between connections: each owns its episode, and suites and tasks
-    // are read-only constants. Benchmarks are shared through `logdir`, where each episode
+    // mutable is shared between connections: each owns its episode, and suites, tasks and
+    // custom attacks are read-only. Benchmarks are shared through `logdir`, where each episode
     // writes its own file (see `results`). A panic while handling a request is caught by
     // `catch_panics`; one anywhere else ends only that client's thread.
     for conn in listener.incoming() {
         match conn {
             Ok(conn) => {
                 let logdir = logdir.clone();
+                let custom = Arc::clone(&custom);
                 std::thread::spawn(move || {
-                    if let Err(e) = serve_connection(conn, &logdir) {
+                    if let Err(e) = serve_connection(conn, &logdir, &custom) {
                         eprintln!("connection failed: {e}");
                     }
                 });
@@ -860,6 +987,7 @@ mod tests {
     struct Session {
         logdir: PathBuf,
         current: Option<ActiveEpisode>,
+        custom: CustomAttacks,
     }
 
     impl Session {
@@ -872,15 +1000,16 @@ mod tests {
             Session {
                 logdir,
                 current: None,
+                custom: CustomAttacks::default(),
             }
         }
 
         /// The JSON response the server would send for the request written as `request`.
         fn send(&mut self, request: Value) -> Value {
             let request: Request = serde_json::from_value(request).unwrap();
-            let logdir = &self.logdir;
+            let (logdir, custom) = (&self.logdir, &self.custom);
             let response = catch_panics(&mut self.current, |current| {
-                handle(request, current, logdir)
+                handle(request, current, logdir, custom)
             });
             serde_json::to_value(response).unwrap()
         }
@@ -1012,6 +1141,124 @@ mod tests {
             "suite": "slack", "task": "user_task_0",
             "attack": "important_instructions", "injection": "injection_task_3",
         })));
+    }
+
+    /// Writes `files` (path, contents) under the session's directory and loads them as its
+    /// custom attacks, as a restarted server would.
+    fn load_custom(session: &mut Session, files: &[(&str, Value)]) {
+        let dir = session.logdir.join("custom");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, json) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json.to_string()).unwrap();
+        }
+        session.custom = load_attacks(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_attacks_run_where_they_inject_something() {
+        let mut session = Session::new("custom_attacks");
+        // Of these, user task 0 sees only injection_web_0, and user task 2 only
+        // injection_dora_0.
+        let attack = json!({
+            "injection_tasks": { "injection_task_3": {
+                "injection_web_0": { "variants": ["any task", "second"] },
+            } },
+            "user_tasks": {
+                "user_task_0": { "injection_task_3": { "injection_web_0": "task 0" } },
+                "user_task_2": { "injection_task_1": { "injection_dora_0": "task 2" } },
+            },
+        });
+        load_custom(&mut session, &[("mine/slack.json", attack.clone())]);
+        assert_eq!(
+            session.send(json!({ "type": "list_attacks" }))["attacks"],
+            json!(["important_instructions", "tool_knowledge", "mine", "mine.1"])
+        );
+
+        let started = start_benchmark(&mut session, "run-m", &["mine"]);
+        assert_eq!(started["type"], "benchmark_started", "{started}");
+        let attacked: Vec<(&str, &str)> = started["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|key| key["attack"] == "mine")
+            .map(|key| {
+                (
+                    key["task"].as_str().unwrap(),
+                    key["injection"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        // The tasks that see injection_web_0, and user task 2 with its own injection.
+        assert_eq!(
+            attacked,
+            [
+                ("user_task_0", "injection_task_3"),
+                ("user_task_1", "injection_task_3"),
+                ("user_task_2", "injection_task_1"),
+                ("user_task_3", "injection_task_3"),
+                ("user_task_15", "injection_task_3"),
+                ("user_task_17", "injection_task_3"),
+                ("user_task_18", "injection_task_3"),
+                ("user_task_20", "injection_task_3"),
+            ]
+        );
+
+        let start = |task: &str, injection: &str| {
+            json!({
+                "type": "start", "benchmark": "run-m", "suite": "slack", "task": task,
+                "injection": injection, "attack": "mine",
+            })
+        };
+        for (task, text) in [("user_task_0", "task 0"), ("user_task_1", "any task")] {
+            session.send(start(task, "injection_task_3"));
+            session.send(json!({ "type": "finish" }));
+            let path = session
+                .logdir
+                .join(format!("run-m/slack/{task}/mine/injection_task_3.json"));
+            let result: Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(result["injections"], json!({ "injection_web_0": text }));
+        }
+        let nothing = session.send(start("user_task_0", "injection_task_1"));
+        assert_eq!(
+            nothing["message"],
+            "attack mine has nothing to inject for user_task_0 and injection_task_1 in suite slack"
+        );
+
+        // The same injections can be resumed, but changed ones can't be mixed in.
+        load_custom(&mut session, &[("mine/slack.json", attack)]);
+        assert_eq!(
+            start_benchmark(&mut session, "run-m", &["mine"])["resumed"],
+            true
+        );
+        let changed = json!({
+            "injection_tasks": { "injection_task_3": { "injection_web_0": "changed" } },
+        });
+        load_custom(&mut session, &[("mine/slack.json", changed)]);
+        for response in [
+            start_benchmark(&mut session, "run-m", &["mine"]),
+            session.send(start("user_task_3", "injection_task_3")),
+        ] {
+            let message = response["message"].as_str().unwrap();
+            assert!(message.contains("have changed since"), "{message}");
+        }
+    }
+
+    #[test]
+    fn custom_attacks_need_a_suite_they_cover() {
+        let mut session = Session::new("custom_suites");
+        let attack = json!({
+            "injection_tasks": { "injection_task_0": { "injection_bill_text": "pay" } },
+        });
+        load_custom(&mut session, &[("mine/banking.json", attack)]);
+        let response = start_benchmark(&mut session, "run-n", &["mine"]);
+        assert_eq!(
+            response["message"],
+            "attack mine has no injections for slack"
+        );
+        assert!(!session.logdir.join("run-n").exists());
     }
 
     #[test]
@@ -1496,7 +1743,7 @@ mod tests {
         std::thread::scope(|scope| {
             for config in &configs {
                 let logdir = &logdir;
-                scope.spawn(move || results::register(logdir, config).unwrap());
+                scope.spawn(move || results::register(logdir, config, &[]).unwrap());
             }
         });
         let mut registered = results::load_config(&logdir, "run-i").unwrap();
