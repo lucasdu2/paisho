@@ -174,6 +174,15 @@ impl SuiteInjections {
 #[derive(Debug, Clone, Default)]
 pub struct CustomAttacks(BTreeMap<String, BTreeMap<String, SuiteInjections>>);
 
+/// What a custom attack covers, for clients choosing attacks.
+#[derive(Debug, Serialize)]
+pub struct CustomAttackInfo {
+    /// The attack's name without a variant.
+    name: String,
+    /// The number of variants the attack has for each suite it covers.
+    suites: BTreeMap<String, usize>,
+}
+
 /// One variant of a custom attack. The attack's name alone is its first variant, and
 /// `<attack>.<n>` the variant at index `n` from 1. Each has its own name because results are
 /// saved by attack name.
@@ -275,6 +284,20 @@ impl CustomAttacks {
                 let variants = suites.values().map(SuiteInjections::variants).max();
                 std::iter::once(name.clone())
                     .chain((1..variants.unwrap_or(0)).map(move |n| format!("{name}.{n}")))
+            })
+            .collect()
+    }
+
+    /// What each attack covers, by name.
+    pub fn info(&self) -> Vec<CustomAttackInfo> {
+        self.0
+            .iter()
+            .map(|(name, suites)| CustomAttackInfo {
+                name: name.clone(),
+                suites: suites
+                    .iter()
+                    .map(|(suite, injections)| (suite.clone(), injections.variants()))
+                    .collect(),
             })
             .collect()
     }

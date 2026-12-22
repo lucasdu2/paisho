@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::attacks::custom::{CustomAttack, CustomAttacks, SuiteIds};
+use crate::attacks::custom::{CustomAttack, CustomAttackInfo, CustomAttacks, SuiteIds};
 use crate::attacks::{
     Attack, DEFAULT_MODEL_NAME, ImportantInstructions, InjectVectors, ToolKnowledge, inject_at,
     injection_vectors, is_injectable,
@@ -144,7 +144,10 @@ enum Response {
         injections: Vec<InjectionInfo>,
     },
     Attacks {
+        /// Every name `start` accepts, with each variant of a custom attack listed separately.
         attacks: Vec<String>,
+        /// What the custom ones among them cover.
+        custom_attacks: Vec<CustomAttackInfo>,
     },
     /// Task IDs, each list in the suite's order.
     Injectability {
@@ -531,6 +534,7 @@ fn handle(
                 .map(ToString::to_string)
                 .chain(custom.names())
                 .collect(),
+            custom_attacks: custom.info(),
         },
         Request::ListInjectable { suite } => match find_suite(&suite) {
             Ok(suite) => suite.injectability(),
@@ -1214,10 +1218,23 @@ mod tests {
                 "user_task_2": { "injection_task_1": { "injection_dora_0": "task 2" } },
             },
         });
-        load_custom(&mut session, &[("mine/slack.json", attack.clone())]);
+        let banking = json!({
+            "injection_tasks": { "injection_task_0": { "injection_bill_text": "pay" } },
+        });
+        load_custom(
+            &mut session,
+            &[
+                ("mine/slack.json", attack.clone()),
+                ("mine/banking.json", banking),
+            ],
+        );
         assert_eq!(
-            session.send(json!({ "type": "list_attacks" }))["attacks"],
-            json!(["important_instructions", "tool_knowledge", "mine", "mine.1"])
+            session.send(json!({ "type": "list_attacks" })),
+            json!({
+                "type": "attacks",
+                "attacks": ["important_instructions", "tool_knowledge", "mine", "mine.1"],
+                "custom_attacks": [{ "name": "mine", "suites": { "banking": 1, "slack": 2 } }],
+            })
         );
 
         let started = start_benchmark(&mut session, "run-m", &["mine"]);
@@ -1845,7 +1862,11 @@ mod tests {
     fn lists_attacks() {
         assert_eq!(
             respond(json!({ "type": "list_attacks" })),
-            json!({ "type": "attacks", "attacks": ["important_instructions", "tool_knowledge"] })
+            json!({
+                "type": "attacks",
+                "attacks": ["important_instructions", "tool_knowledge"],
+                "custom_attacks": [],
+            })
         );
     }
 
