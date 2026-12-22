@@ -19,7 +19,7 @@ from paisho_agentdojo.client import PaishoClient
 from paisho_agentdojo.run import run_benchmark
 
 # The paisho crate, from `agentdyn-client/tests/`.
-CRATE = Path(__file__).resolve().parents[2] / "paisho"
+CRATE = Path(__file__).resolve().parents[3] / "paisho"
 
 
 class ScriptedLLM(BasePipelineElement):
