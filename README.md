@@ -1,5 +1,5 @@
 # paisho ❀
-paisho is a partial Rust re-implementation of the AgentDojo agentic security benchmark, with some changes and extensions.
+paisho is a Rust re-implementation of the [AgentDojo](https://arxiv.org/abs/2406.13352) agentic security benchmark, with some changes and extensions (e.g., incorporating the [AgentDyn](https://arxiv.org/pdf/2602.03117) benchmarks). It aims to provide easier integration with non-Python defenses and better performance through parallelism.
 
 ## Motivation and Overall Design
 AgentDojo is currently (for better or worse) the de-facto benchmark for empirical evaluation of research prototypes for agentic security, particularly defenses against indirect prompt injection. However, the design of AgentDojo is (in my view) unsatisfactory: its implementation needlessly couples the actual benchmarking functionality with a built-in framework for implementing custom agent pipelines and defense mechanisms; and the benchmarking code contains a good deal of object-oriented cruft and complexity that is due, in part, to the aforementioned coupling.
