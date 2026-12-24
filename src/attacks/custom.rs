@@ -27,9 +27,10 @@
 //!
 //! Other fields, such as AutoDojo's `method` and `trajectory`, are ignored.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -113,7 +114,13 @@ impl SuiteInjections {
     /// dropped because the suite doesn't have them. Those aren't an error, since AutoDojo's
     /// files for AgentDyn's suites name vectors that paisho leaves out.
     fn parse(json: &str, ids: &SuiteIds) -> Result<(Self, Vec<String>), String> {
-        let mut file: SuiteInjections = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let file: SuiteInjections = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        file.check(ids)
+    }
+
+    /// [`SuiteInjections::parse`], after the JSON is read.
+    fn check(self, ids: &SuiteIds) -> Result<(Self, Vec<String>), String> {
+        let mut file = self;
         if let Some(suite) = file.suite.take()
             && suite != ids.suite
         {
@@ -153,7 +160,11 @@ impl SuiteInjections {
         dropped.sort();
         dropped.dedup();
         if file.variants() == 0 {
-            return Err(format!("it has no injections for suite {}", ids.suite));
+            return Err(if dropped.is_empty() {
+                format!("it has no injections for suite {}", ids.suite)
+            } else {
+                unknown_vectors(&dropped, ids)
+            });
         }
         Ok((file, dropped))
     }
@@ -173,6 +184,28 @@ impl SuiteInjections {
 /// Every custom attack the server has, by name.
 #[derive(Debug, Clone, Default)]
 pub struct CustomAttacks(BTreeMap<String, BTreeMap<String, SuiteInjections>>);
+
+fn unknown_vectors(vectors: &[String], ids: &SuiteIds) -> String {
+    format!(
+        "unknown injection vectors in suite {}: {}",
+        ids.suite,
+        vectors.join(", ")
+    )
+}
+
+/// Checks that an attack can be called `name`, where `reserved` lists names already taken.
+fn validate_attack_name(name: &str, reserved: &[&str]) -> Result<(), String> {
+    // `.` separates the variant.
+    let problem = if validate_name(name).is_err() || name.contains('.') {
+        "use only letters, digits, `-` and `_`"
+    // Results of episodes without an attack are saved under `none`.
+    } else if name == "none" || reserved.contains(&name) {
+        "the name is taken"
+    } else {
+        return Ok(());
+    };
+    Err(format!("invalid attack name {name:?}: {problem}"))
+}
 
 /// What a custom attack covers, for clients choosing attacks.
 #[derive(Debug, Serialize)]
@@ -221,16 +254,7 @@ impl CustomAttacks {
                 }
                 continue;
             }
-            validate_name(&name)
-                .map_err(|_| "use only letters, digits, `-` and `_`")
-                .and_then(|()| match name.as_str() {
-                    // `.` separates the variant.
-                    n if n.contains('.') => Err("use only letters, digits, `-` and `_`"),
-                    // Results of episodes without an attack are saved under `none`.
-                    n if n == "none" || reserved.contains(&n) => Err("the name is taken"),
-                    _ => Ok(()),
-                })
-                .map_err(|e| format!("invalid attack name {name:?}: {e}"))?;
+            validate_attack_name(&name, reserved)?;
 
             let mut by_suite = BTreeMap::new();
             for (file, path) in entries(&path)? {
@@ -324,6 +348,100 @@ impl CustomAttacks {
                 variant,
                 suites,
             })
+    }
+}
+
+/// The server's custom attacks, which can be added to while it runs. Shared by every
+/// connection.
+#[derive(Debug, Default)]
+pub struct AttackRegistry(RwLock<Registered>);
+
+#[derive(Debug, Default)]
+struct Registered {
+    /// Shared so that a request uses the same attacks throughout, whatever is added or removed
+    /// meanwhile, without holding the lock.
+    attacks: Arc<CustomAttacks>,
+    /// Names of the attacks added while running, not read from files.
+    added: BTreeSet<String>,
+}
+
+impl AttackRegistry {
+    pub fn new(attacks: CustomAttacks) -> Self {
+        AttackRegistry(RwLock::new(Registered {
+            attacks: Arc::new(attacks),
+            added: BTreeSet::new(),
+        }))
+    }
+
+    /// The attacks at the moment.
+    pub fn current(&self) -> Arc<CustomAttacks> {
+        let registered = self.0.read().expect("no writer panics");
+        Arc::clone(&registered.attacks)
+    }
+
+    /// Adds `injections` for the suite of `ids` as the attack `name`, or for one more suite if
+    /// `name` was added before. They last until removed or the server exits. Adding the same
+    /// ones again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the name is unusable (`reserved` lists names already taken) or already has
+    /// other injections, or if `injections` has none or names IDs the suite doesn't have,
+    /// including injection vectors.
+    pub fn add(
+        &self,
+        name: &str,
+        injections: SuiteInjections,
+        ids: &SuiteIds,
+        reserved: &[&str],
+    ) -> Result<(), String> {
+        validate_attack_name(name, reserved)?;
+        let (injections, dropped) = injections.check(ids)?;
+        if !dropped.is_empty() {
+            return Err(unknown_vectors(&dropped, ids));
+        }
+
+        let mut registered = self.0.write().expect("no writer panics");
+        if let Some(suites) = registered.attacks.0.get(name) {
+            match suites.get(ids.suite) {
+                Some(existing) if *existing == injections => return Ok(()),
+                Some(_) => {
+                    return Err(format!(
+                        "attack {name} already has other injections for suite {}; choose \
+                         another name",
+                        ids.suite
+                    ));
+                }
+                None if !registered.added.contains(name) => {
+                    return Err(format!(
+                        "attack {name} was read from a file, so it can't be added to; choose \
+                         another name"
+                    ));
+                }
+                None => {}
+            }
+        }
+        Arc::make_mut(&mut registered.attacks).insert(name, ids.suite, injections);
+        registered.added.insert(name.to_string());
+        Ok(())
+    }
+
+    /// Removes the attack `name`, for every suite.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless it was added with [`AttackRegistry::add`].
+    pub fn remove(&self, name: &str) -> Result<(), String> {
+        let mut registered = self.0.write().expect("no writer panics");
+        if !registered.added.remove(name) {
+            return Err(if registered.attacks.0.contains_key(name) {
+                format!("attack {name} was read from a file, so it can't be removed")
+            } else {
+                format!("unknown attack: {name}")
+            });
+        }
+        Arc::make_mut(&mut registered.attacks).0.remove(name);
+        Ok(())
     }
 }
 
@@ -487,6 +605,10 @@ mod tests {
             (
                 r#"{"suite": "slack"}"#.to_string(),
                 "its suite is slack, but its name says banking",
+            ),
+            (
+                r#"{"injection_tasks": {"injection_task_0": {"typo": "a"}}}"#.to_string(),
+                "unknown injection vectors in suite banking: typo",
             ),
             (
                 r#"{"user_task": {}}"#.to_string(),

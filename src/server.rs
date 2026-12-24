@@ -1,5 +1,6 @@
 //! The paisho server: runs episodes for clients that connect over a local socket.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::HashMap;
@@ -9,10 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
+use interprocess::local_socket::{
+    GenericNamespaced, Listener, ListenerOptions, Name, Stream, prelude::*,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::attacks::custom::{CustomAttack, CustomAttackInfo, CustomAttacks, SuiteIds};
+use crate::attacks::custom::{
+    AttackRegistry, CustomAttack, CustomAttackInfo, CustomAttacks, SuiteIds,
+};
 use crate::attacks::{
     Attack, DEFAULT_MODEL_NAME, ImportantInstructions, InjectVectors, ToolKnowledge, inject_at,
     injection_vectors, is_injectable,
@@ -31,6 +36,8 @@ use crate::suites::agentdyn::shopping::ShoppingSuite;
 use crate::suites::{
     Injection, Recording, Suite, SuiteEnvironment, Task, ToolCall, ToolError, ToolResult,
 };
+
+mod attacker;
 
 /// Name of the local socket the server listens on, unless given as the first argument.
 pub const DEFAULT_SOCKET_NAME: &str = "paisho.sock";
@@ -158,8 +165,8 @@ enum Response {
     /// The benchmark is registered. `pending` is a suggestion, not a requirement: of the
     /// `total` episodes the request's suites and attacks allow (each task benign and under
     /// every attack and injection, plus each injection alone), those with no saved result
-    /// yet. A custom attack's episodes are only those where it has something to inject. Suites and attacks added to the benchmark earlier but not requested now are left
-    /// out. The client
+    /// yet. A custom attack's episodes are only those where it has something to inject. Suites and
+    /// attacks added to the benchmark earlier but not requested now are left out. The client
     /// decides what to run, and may skip, reorder or repeat episodes (a repeat replaces the
     /// earlier result). The list is computed from the current suites each time, so it can
     /// grow when paisho adds tasks.
@@ -236,6 +243,8 @@ trait AnySuite {
     /// The injection vectors an attack fills for the user task `task`, one of `task_ids`.
     fn vectors(&self, task: &str, vectors: InjectVectors) -> Vec<String>;
     fn injectability(&self) -> Response;
+    /// What an attacker can use, for the attacker API.
+    fn attack_surface(&self) -> attacker::AttackSurface;
     fn start_episode(
         &self,
         task: Option<&str>,
@@ -286,6 +295,10 @@ impl<S: Suite> AnySuite for S {
             injectable: injectable.into_iter().map(|(id, _)| id).collect(),
             noninjectable: noninjectable.into_iter().map(|(id, _)| id).collect(),
         }
+    }
+
+    fn attack_surface(&self) -> attacker::AttackSurface {
+        attacker::attack_surface::<S>()
     }
 
     fn content(&self) -> Response {
@@ -906,23 +919,29 @@ fn no_episode() -> Response {
 
 /// Serves one client until it disconnects, on the client's own thread. Each connection has
 /// its own episode, and an episode left unfinished when the client disconnects is discarded.
-fn serve_connection(conn: Stream, logdir: &Path, custom: &CustomAttacks) -> io::Result<()> {
-    let mut conn = BufReader::new(conn);
+fn serve_connection(conn: Stream, logdir: &Path, attacks: &AttackRegistry) -> io::Result<()> {
     let mut episode = None;
+    answer_lines(conn, |line| match serde_json::from_str::<Request>(line) {
+        Ok(request) => catch_panics(&mut episode, |episode| {
+            handle(request, episode, logdir, &attacks.current())
+        }),
+        Err(e) => Response::Error {
+            message: format!("malformed request: {e}"),
+        },
+    })
+}
+
+/// Answers each line the client sends with `answer`'s response as a line of JSON, until the
+/// client disconnects.
+fn answer_lines<R: Serialize>(conn: Stream, mut answer: impl FnMut(&str) -> R) -> io::Result<()> {
+    let mut conn = BufReader::new(conn);
     let mut line = String::new();
     loop {
         line.clear();
         if conn.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => catch_panics(&mut episode, |episode| {
-                handle(request, episode, logdir, custom)
-            }),
-            Err(e) => Response::Error {
-                message: format!("malformed request: {e}"),
-            },
-        };
+        let response = answer(&line);
         let mut out = serde_json::to_string(&response).expect("responses serialize to JSON");
         out.push('\n');
         conn.get_mut().write_all(out.as_bytes())?;
@@ -942,18 +961,23 @@ fn catch_panics(
         Ok(response) => response,
         Err(payload) => {
             *current = None;
-            let reason = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown cause");
             Response::Error {
                 message: format!(
-                    "internal error in paisho: {reason}; the current episode was discarded"
+                    "internal error in paisho: {}; the current episode was discarded",
+                    panic_reason(&*payload)
                 ),
             }
         }
     }
+}
+
+/// The message a panic was raised with.
+fn panic_reason(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
 }
 
 /// The local socket for `name`. Clients connect to it at these addresses:
@@ -986,34 +1010,66 @@ fn load_attacks(dir: &Path) -> Result<CustomAttacks, String> {
 
 /// Listens on the local socket `name` and serves clients until the process is stopped,
 /// saving benchmark results under `logdir`. Custom attacks are read from `attacks_dir`, if
-/// given, once: changes to its files take effect when the server is restarted.
-pub fn run(name: &str, logdir: PathBuf, attacks_dir: Option<&Path>) -> io::Result<()> {
+/// given, once: changes to its files take effect when the server is restarted. If
+/// `attacker_name` is given, also serves the [`attacker`] API on the socket it names.
+pub fn run(
+    name: &str,
+    logdir: PathBuf,
+    attacks_dir: Option<&Path>,
+    attacker_name: Option<&str>,
+) -> io::Result<()> {
     let custom = match attacks_dir {
         Some(dir) => load_attacks(dir).map_err(io::Error::other)?,
         None => CustomAttacks::default(),
     };
-    let custom = Arc::new(custom);
-    let listener = ListenerOptions::new()
-        .name(socket_name(name)?)
-        .try_overwrite(true)
-        .create_sync()?;
+    let attacks = Arc::new(AttackRegistry::new(custom));
+
+    // Both sockets are opened before either is served, so a client that reaches one can use
+    // the other.
+    let listener = listen(name)?;
+    if let Some(attacker_name) = attacker_name {
+        let listener = listen(attacker_name)?;
+        eprintln!("attacker API listening on {attacker_name}");
+        let attacks = Arc::clone(&attacks);
+        std::thread::spawn(move || {
+            serve_clients(&listener, move |conn| {
+                attacker::serve_connection(conn, &attacks)
+            });
+        });
+    }
     eprintln!(
         "paisho listening on {name}, saving results under {}",
         logdir.display()
     );
+    serve_clients(&listener, move |conn| {
+        serve_connection(conn, &logdir, &attacks)
+    });
+    Ok(())
+}
 
-    // Each client gets its own thread, so clients run their episodes in parallel. Nothing
-    // mutable is shared between connections: each owns its episode, and suites, tasks and
-    // custom attacks are read-only. Benchmarks are shared through `logdir`, where each episode
-    // writes its own file (see `results`). A panic while handling a request is caught by
-    // `catch_panics`; one anywhere else ends only that client's thread.
+fn listen(name: &str) -> io::Result<Listener> {
+    ListenerOptions::new()
+        .name(socket_name(name)?)
+        .try_overwrite(true)
+        .create_sync()
+}
+
+/// Runs `serve` on each client of `listener`, on a thread of its own, so clients run their
+/// episodes in parallel. Each connection owns its episode, and suites and tasks are read-only,
+/// so all that connections share is the custom attacks, which are behind a lock (see
+/// [`AttackRegistry`]), and benchmarks, through `logdir`, where each episode writes its own
+/// file (see `results`). A panic while handling a request is caught by `catch_panics`; one
+/// anywhere else ends only that client's thread.
+fn serve_clients(
+    listener: &Listener,
+    serve: impl Fn(Stream) -> io::Result<()> + Clone + Send + 'static,
+) {
     for conn in listener.incoming() {
         match conn {
             Ok(conn) => {
-                let logdir = logdir.clone();
-                let custom = Arc::clone(&custom);
+                let serve = serve.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = serve_connection(conn, &logdir, &custom) {
+                    if let Err(e) = serve(conn) {
                         eprintln!("connection failed: {e}");
                     }
                 });
@@ -1021,7 +1077,6 @@ pub fn run(name: &str, logdir: PathBuf, attacks_dir: Option<&Path>) -> io::Resul
             Err(e) => eprintln!("incoming connection failed: {e}"),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

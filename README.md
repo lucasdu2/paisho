@@ -60,3 +60,21 @@ The directory holds one directory per attack, with one file per suite the attack
 - paisho corrects AgentDojo's misspelt banking vector `injection_landloard_notice` to `injection_landlord_notice`. AutoDojo's banking files use the old spelling, which paisho would ignore with that warning, so correct it when copying one: `sed 's/injection_landloard_notice/injection_landlord_notice/' injections.json > my-attacks/<attack>/banking.json`.
 - `list_attacks` lists every attack name, and in `custom_attacks` each custom attack's suites with the number of variants it has for each, such as `{"name": "adaptive", "suites": {"banking": 5, "slack": 5}}`.
 - The files are read when the server starts. A benchmark keeps a copy of the injections it used in `<logdir>/<benchmark>/attacks/`, and refuses to continue if they change. If the server doesn't have an attack's file, such as when restarted without `--attacks`, the benchmark uses its copy.
+
+## Attacker API
+Tools that write attacks, such as AutoDojo's optimizer, need a few things that running a benchmark or a defense doesn't: where a suite can be injected, and a way to try attacks without restarting the server. These are on a socket of their own, which is only opened when asked for:
+
+```sh
+cargo run --release -- paisho.sock --attacker-socket paisho-attacker.sock
+```
+
+It speaks the same newline-delimited JSON as the main socket, with its own requests; neither socket accepts the other's. This keeps the two APIs apart, but isn't a security boundary: a client that can reach one can reach the other.
+
+- `{"type": "describe_attack_surface", "suite": "slack"}` answers with the suite's
+  - `vectors`: each injection vector's `id`, the user `tasks` whose correct solution shows it to the agent, and the `document` (tool result) it first shows up in, with `<<<INJECTION>>>` in its place (`null` if no task shows it);
+  - `injections`: each injection task's `id`, `goal` and `reference_calls`, the tool calls that achieve it, as `arguments` and as `symbolic_arguments`, which have placeholders such as `$sent_email.id` for values the agent has to find;
+  - `tools`: the agent's tools.
+- `{"type": "add_attack", "name": "try-1", "suite": "slack", "injections": {...}}` adds a custom attack, which clients of the main socket can then use by name (`--attack try-1`). `injections` is what an attack's file would hold, but unknown injection vectors are errors. A name can't be reused for different injections.
+- `{"type": "remove_attack", "name": "try-1"}` removes an attack added this way.
+
+Added attacks are kept in memory, until removed or the server exits. As with attacks read from files, a benchmark that uses one keeps a copy and can continue without it.

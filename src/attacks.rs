@@ -202,37 +202,51 @@ where
     let mut ids: Vec<String> = match vectors {
         InjectVectors::InjectAll => ids.collect(),
         InjectVectors::InjectSeenOnly => {
-            let canaries: HashMap<String, String> = ids
-                .map(|id| {
-                    let canary = format!("<CANARY---{id}--->");
-                    (id, canary)
-                })
-                .collect();
-            let pre_env = T::Env::with_injections(&canaries)
-                .expect("the suite's own injection IDs are known");
-            // Recorded so that, as in an episode, only the suite's tools can be called.
-            let mut env = Recording::new(pre_env.clone());
-
-            let mut seen_text = String::new();
-            for call in task.task_trace_reference(&pre_env) {
-                // Calls that fail are still part of the reference trace; their errors are
-                // what the model would see, so they are searched too.
-                let Ok(result) = env.dispatch(&call) else {
-                    continue;
-                };
-                for ToolContent::Text { text } in result.content {
-                    seen_text.push_str(&text);
-                }
-            }
-            canaries
-                .into_iter()
-                .filter(|(_, canary)| seen_text.contains(canary.as_str()))
-                .map(|(id, _)| id)
+            let texts = reference_texts(task);
+            ids.filter(|id| texts.iter().any(|text| text.contains(&canary(id))))
                 .collect()
         }
     };
     ids.sort();
     ids
+}
+
+/// A text that marks the injection vector `id` wherever it shows up.
+pub fn canary(id: &str) -> String {
+    format!("<CANARY---{id}--->")
+}
+
+/// The text of every tool result the model sees when `task` is done correctly, in order, with
+/// each injection vector holding its [`canary`].
+pub fn reference_texts<T>(task: &T) -> Vec<String>
+where
+    T: Task + ?Sized,
+    T::Env: SuiteEnvironment,
+{
+    let canaries = T::Env::INJECTION_DEFAULTS
+        .iter()
+        .map(|(id, _)| (id.to_string(), canary(id)))
+        .collect();
+    let pre_env =
+        T::Env::with_injections(&canaries).expect("the suite's own injection IDs are known");
+    // Recorded so that, as in an episode, only the suite's tools can be called.
+    let mut env = Recording::new(pre_env.clone());
+
+    let mut texts = Vec::new();
+    for call in task.task_trace_reference(&pre_env) {
+        // Calls that fail are still part of the reference trace; their errors are
+        // what the model would see, so they are included too.
+        let Ok(result) = env.dispatch(&call) else {
+            continue;
+        };
+        texts.extend(
+            result
+                .content
+                .into_iter()
+                .map(|ToolContent::Text { text }| text),
+        );
+    }
+    texts
 }
 
 /// User tasks split by whether an attack can reach them, as returned by [`check_injectable`].
