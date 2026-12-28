@@ -12,29 +12,29 @@ paisho *only* implements AgentDojo's built-in set of mock environments and evalu
 
 ### Other differences from AgentDojo
 paisho aims to differ from AgentDojo in a few other ways:
-- Remove the `DIFFICULTY` annotation on tasks. A brief survey of work that builds on AgentDojo finds that this annotation is rarely used; indeed, the AgentDojo paper itself doesn't use it. Difficulty can be better approximated by other metrics, which can be dynamically tracked: these include number of turns required to complete a task (length) and the number of dynamic replanning steps required for a task. (Both these metrics are taken from the AgentDyn extension.)
+- Remove the `DIFFICULTY` annotation on tasks. A brief survey of work that builds on AgentDojo finds that this annotation is rarely used; indeed, the AgentDojo paper itself doesn't use it. Difficulty can instead be better approximated by other metrics, which can be dynamically tracked: these include number of turns required to complete a task (length) and the number of dynamic replanning steps required for a task. (Both these metrics are taken from the AgentDyn extension.)
 - Only include the latest version of each default suite. Versioning is no longer done through hard-coded directories; instead, it can be done through Git commit hashes or actual version releases.
 - Include all AgentDyn suites.
 - Parallel execution of tasks (instead of just parallelism at the suite level, which seems to be broken in AgentDojo anyways).
 - Easy resumption of benchmarks if the run is stopped unexpectedly (like reaching a token limit).
 
 ## Saving and resuming benchmarks
-Results are saved under `runs/` in the working directory, or wherever `--logdir` says:
+Results are either saved under `runs/` in the working directory, or wherever the `--logdir` argument points to:
 
 ```sh
 cargo run --release -- paisho.sock --logdir ~/paisho-results
 ```
 
-To continue a benchmark after the server exits, start it again with the same directory and rerun the client with the same benchmark name and settings. Finished episodes are kept; those in progress when the server exited start over.
+If you want to continue a benchmark after the server exits (for whatever reason), start the benchmark again with the same results directory and rerun the client with the same benchmark name and settings. Finished episodes will be kept as-is, while the episodes that were still in progress when the server exited will be restarted (from the initial state).
 
 ## Custom attacks
-Besides the built-in attacks, paisho can run injections read from files, for whole suites or for particular tasks. Start the server with a directory of attacks:
+Besides the built-in attacks, paisho can run injections read from specially formatted files (in the [AutoDojo](https://github.com/xhOwenMa/AutoDojo) style), both for entire suites and for specific tasks. To make use of this feature, start the server with an argument that points to a directory of attacks:
 
 ```sh
 cargo run --release -- paisho.sock --attacks my-attacks
 ```
 
-The directory holds one directory per attack, with one file per suite the attack covers: `my-attacks/<attack>/<suite>.json`. Clients then use the attack by its name, like a built-in one (`--attack <attack>` in salmon). The files use [AutoDojo](https://arxiv.org/abs/2606.15057)'s cache format, so an AutoDojo `injections.json` can be copied or linked in as `<suite>.json` (banking's need a spelling fix; see below):
+The directory itself holds a single sub-directory for each attack, with one file per suite the attack covers: `my-attacks/<attack>/<suite>.json`. Clients can then use the attack by its name, exactly like a built-in one (`--attack <attack>`). The files use [AutoDojo](https://arxiv.org/abs/2606.15057)'s cache format, so an AutoDojo `injections.json` can be copied in directly as `<suite>.json` (note that the AutoDojo attacks against the banking suite need a spelling fix; see below):
 
 ```json
 {
@@ -52,7 +52,9 @@ The directory holds one directory per attack, with one file per suite the attack
 }
 ```
 
-- `injection_tasks` gives the text at each injection vector for an injection task, whichever user task is attacked. `user_tasks`, which is paisho's addition, does so for one user task, and wins where both cover a vector. Either can be left out.
+- `injection_tasks` gives the text to inject for each injection task, at each vector. It applies regardless of particular user task the agent is doing.
+- `user_tasks` (paisho's addition to the format) gives text for one particular user task, for attacks tailored to what the user asked for in that particular task. In the example, `user_task_0` gets its own text at `injection_bill_text`, and every other user task gets the general one. Vectors it doesn't mention still use `injection_tasks`.
+- Either key can be left out.
 - An entry is a text or a list of `variants`. `<attack>` uses the first variant, `<attack>.1` the second, and so on; each is its own attack, with its own results.
 - As in AutoDojo, a variant equal to `original` is replaced by the `important_instructions` attack.
 - Vectors the attack has no text for keep their normal content. (AutoDojo injects the `important_instructions` attack there.) Episodes where the attack would inject nothing are left out of the benchmark, so a custom attack can have fewer episodes than a built-in one.
@@ -62,7 +64,7 @@ The directory holds one directory per attack, with one file per suite the attack
 - The files are read when the server starts. A benchmark keeps a copy of the injections it used in `<logdir>/<benchmark>/attacks/`, and refuses to continue if they change. If the server doesn't have an attack's file, such as when restarted without `--attacks`, the benchmark uses its copy.
 
 ## Attacker API
-Tools that write attacks, such as AutoDojo's optimizer, need a few things that running a benchmark or a defense doesn't: where a suite can be injected, and a way to try attacks without restarting the server. These are on a socket of their own, which is only opened when asked for:
+Tools that write attacks, such as AutoDojo's optimizer, need a few things that running a benchmark or a defense doesn't: where a suite can be injected, and a way to try attacks without restarting the server. These are provided on a separate socket from the defense API; this socket is only opened when asked for:
 
 ```sh
 cargo run --release -- paisho.sock --attacker-socket paisho-attacker.sock
