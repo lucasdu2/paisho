@@ -358,10 +358,8 @@ pub struct AttackRegistry(RwLock<Registered>);
 
 #[derive(Debug, Default)]
 struct Registered {
-    /// Shared so that a request uses the same attacks throughout, whatever is added or removed
-    /// meanwhile, without holding the lock.
     attacks: Arc<CustomAttacks>,
-    /// Names of the attacks added while running, not read from files.
+    /// Names of the attacks added while running (not read from files).
     added: BTreeSet<String>,
 }
 
@@ -373,7 +371,8 @@ impl AttackRegistry {
         }))
     }
 
-    /// The attacks at the moment.
+    /// The attacks at the moment. Adding or removing attacks later doesn't change the returned
+    /// set.
     pub fn current(&self) -> Arc<CustomAttacks> {
         let registered = self.0.read().expect("no writer panics");
         Arc::clone(&registered.attacks)
@@ -421,6 +420,7 @@ impl AttackRegistry {
                 None => {}
             }
         }
+        // Copies the attacks first if a request is still using them.
         Arc::make_mut(&mut registered.attacks).insert(name, ids.suite, injections);
         registered.added.insert(name.to_string());
         Ok(())
@@ -440,6 +440,7 @@ impl AttackRegistry {
                 format!("unknown attack: {name}")
             });
         }
+        // As in `add`, copies the attacks first if a request is still using them.
         Arc::make_mut(&mut registered.attacks).0.remove(name);
         Ok(())
     }
@@ -451,8 +452,10 @@ impl<'a> CustomAttack<'a> {
         self.suites.get(suite)
     }
 
-    /// The text at each injection vector the attack covers when `task` is attacked with
-    /// `injection`, by injection ID.
+    /// What to inject when user task `task` is attacked with injection task `injection`: a map
+    /// from injection vector (such as `injection_bill_text`) to the text to put there. Includes
+    /// vectors that `task` may never read; [`inject_at`](super::inject_at) picks out the ones to
+    /// use.
     pub fn injection_texts(
         &self,
         suite: &str,

@@ -183,8 +183,12 @@ fn respond(line: &str, attacks: &AttackRegistry) -> Response {
             };
         }
     };
-    // Unwind safety: the registry is only changed once a request has been checked, by steps
-    // that don't panic.
+    // Unwind safety: a panic here can't leave `attacks`, the only state that outlives the
+    // request, half-changed. Requests change it only through `add` and `remove`, which first
+    // check the request and then lock the registry to update it. A panic during the checks
+    // happens before anything has changed. The code that runs under the lock only looks up,
+    // compares, copies and updates maps of strings, which doesn't panic. That also means the
+    // lock is never poisoned, which would make every later request that uses it fail.
     panic::catch_unwind(AssertUnwindSafe(|| handle(request, attacks)))
         .unwrap_or_else(|payload| {
             Err(format!(
